@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0f172a" />
+  <path d="M96 320C140 184 372 184 416 320" stroke="#f59e0b" stroke-width="32" stroke-linecap="round" />
+  <circle cx="136" cy="200" r="46" fill="#ea580c" />
+  <circle cx="376" cy="200" r="46" fill="#10b981" />
+  <text x="256" y="390" text-anchor="middle" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="40" font-weight="800">BhashaSetu</text>
+</svg>
