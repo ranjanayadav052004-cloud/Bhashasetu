@@ -86,6 +86,72 @@ export async function requestTranslate(
 }
 
 let activeAudioElement: HTMLAudioElement | null = null;
+// Keep a strong reference so mobile Chrome doesn't GC active utterances mid-speech
+let activeUtteranceRef: SpeechSynthesisUtterance | null = null;
+let audioUnlocked = false;
+
+/**
+ * Must be called synchronously inside a user tap/click handler on Android Chrome & iOS Safari
+ * before async translation fetches, so subsequent TTS playback is permitted by mobile autoplay policies.
+ */
+export function unlockSpeechAudio(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if ('speechSynthesis' in window) {
+      const synth = window.speechSynthesis;
+      synth.getVoices();
+      if (synth.paused) {
+        synth.resume();
+      }
+      if (!audioUnlocked && !synth.speaking) {
+        const primer = new SpeechSynthesisUtterance(' ');
+        primer.volume = 0;
+        primer.rate = 10;
+        synth.speak(primer);
+      }
+    }
+
+    const WinWithAudio = window as unknown as {
+      AudioContext?: typeof AudioContext;
+      webkitAudioContext?: typeof AudioContext;
+    };
+    const AudioCtx = WinWithAudio.AudioContext ?? WinWithAudio.webkitAudioContext;
+    if (AudioCtx && !audioUnlocked) {
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => undefined);
+      }
+      setTimeout(() => {
+        void ctx.close().catch(() => undefined);
+      }, 200);
+    }
+    audioUnlocked = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isSpeechAudioUnlocked(): boolean {
+  return audioUnlocked;
+}
+
+function loadVoicesWithWait(synth: SpeechSynthesis): Promise<SpeechSynthesisVoice[]> {
+  const existing = synth.getVoices();
+  if (existing.length > 0) return Promise.resolve(existing);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      synth.removeEventListener?.('voiceschanged', finish);
+      resolve(synth.getVoices());
+    };
+    synth.addEventListener?.('voiceschanged', finish);
+    setTimeout(finish, 300);
+  });
+}
 
 function pickBestBrowserVoice(
   voices: SpeechSynthesisVoice[],
@@ -100,42 +166,76 @@ function pickBestBrowserVoice(
     );
     if (match) return match;
   }
+  const exactLang = voices.find((v) => v.lang.toLowerCase() === cfg.ttsLang.toLowerCase());
+  if (exactLang) return exactLang;
+
   const prefixMatch = voices.find((v) =>
     v.lang.toLowerCase().startsWith(cfg.shortCode.toLowerCase())
   );
   return prefixMatch ?? null;
 }
 
-export function speakWithBrowserTts(
+export async function speakWithBrowserTts(
   text: string,
   lang: LanguageCode,
   speechRate = 0.95
 ): Promise<void> {
-  return new Promise((resolve) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) {
+    return;
+  }
+
+  const synth = window.speechSynthesis;
+  const voices = await loadVoicesWithWait(synth);
+
+  await new Promise<void>((resolve) => {
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      activeUtteranceRef = null;
       resolve();
-      return;
+    };
+
+    // On mobile Safari/Chrome, cancel() followed immediately by speak() can drop the utterance.
+    if (activeUtteranceRef) {
+      activeUtteranceRef.onend = null;
+      activeUtteranceRef.onerror = null;
+      activeUtteranceRef = null;
+    }
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
     }
 
-    const synth = window.speechSynthesis;
-    synth.cancel();
+    const startSpeak = () => {
+      const cfg = getLanguageConfig(lang);
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = cfg.ttsLang;
+      utterance.rate = Math.min(1.35, Math.max(0.7, speechRate));
+      utterance.pitch = 1;
+      utterance.volume = 1;
 
-    const cfg = getLanguageConfig(lang);
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = cfg.ttsLang;
-    utterance.rate = Math.min(1.35, Math.max(0.7, speechRate));
-    utterance.pitch = 1;
+      const chosenVoice = pickBestBrowserVoice(voices, lang);
+      if (chosenVoice) {
+        utterance.voice = chosenVoice;
+      }
 
-    const voices = synth.getVoices();
-    const chosenVoice = pickBestBrowserVoice(voices, lang);
-    if (chosenVoice) {
-      utterance.voice = chosenVoice;
-    }
+      utterance.onend = done;
+      utterance.onerror = done;
+      activeUtteranceRef = utterance;
 
-    utterance.onend = () => resolve();
-    utterance.onerror = () => resolve();
+      if (synth.paused) {
+        synth.resume();
+      }
+      synth.speak(utterance);
+      if (synth.paused) {
+        synth.resume();
+      }
 
-    synth.speak(utterance);
+      // Safety fallback in case mobile browser fails to fire onend
+      setTimeout(done, 14000);
+    };
+
+    setTimeout(startSpeak, 50);
   });
 }
 
@@ -155,45 +255,45 @@ export async function speakTranslatedAudio(
     prefs.apiKeys.elevenlabsApiKey.trim() || prefs.apiKeys.openaiApiKey.trim()
   );
 
-  // Try /api/tts if client keys exist or server might have env keys
-  try {
-    const res = await fetch('/api/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        lang,
-        clientKeys: hasNeuralKey
-          ? {
-              elevenlabsApiKey: prefs.apiKeys.elevenlabsApiKey,
-              openaiApiKey: prefs.apiKeys.openaiApiKey,
-            }
-          : undefined,
-      }),
-    });
-
-    const contentType = res.headers.get('content-type') ?? '';
-    if (res.ok && contentType.includes('audio/')) {
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.playbackRate = Math.min(1.25, Math.max(0.8, prefs.speechRate));
-      activeAudioElement = audio;
-      await new Promise<void>((resolve) => {
-        audio.onended = () => {
-          URL.revokeObjectURL(url);
-          resolve();
-        };
-        audio.onerror = () => {
-          URL.revokeObjectURL(url);
-          resolve();
-        };
-        audio.play().catch(() => resolve());
+  // Only call /api/tts for neural audio if user has neural TTS configured; otherwise skip network round-trip for instant mobile TTS
+  if (hasNeuralKey) {
+    try {
+      const res = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          lang,
+          clientKeys: {
+            elevenlabsApiKey: prefs.apiKeys.elevenlabsApiKey,
+            openaiApiKey: prefs.apiKeys.openaiApiKey,
+          },
+        }),
       });
-      return 'neural';
+
+      const contentType = res.headers.get('content-type') ?? '';
+      if (res.ok && contentType.includes('audio/')) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audio.playbackRate = Math.min(1.25, Math.max(0.8, prefs.speechRate));
+        activeAudioElement = audio;
+        await new Promise<void>((resolve) => {
+          audio.onended = () => {
+            URL.revokeObjectURL(url);
+            resolve();
+          };
+          audio.onerror = () => {
+            URL.revokeObjectURL(url);
+            resolve();
+          };
+          audio.play().catch(() => resolve());
+        });
+        return 'neural';
+      }
+    } catch {
+      // Fall back silently to browser TTS
     }
-  } catch {
-    // Fall back silently to browser TTS
   }
 
   await speakWithBrowserTts(text, lang, prefs.speechRate);

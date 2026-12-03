@@ -43,6 +43,7 @@ async function translateWithGemini(
           generationConfig: {
             temperature: 0.2,
             maxOutputTokens: 256,
+            thinkingConfig: { thinkingBudget: 0 },
           },
         }),
       }
@@ -108,6 +109,36 @@ async function translateWithOpenAI(
   }
 }
 
+async function translateWithGoogleFree(
+  text: string,
+  sourceLang: LanguageCode,
+  targetLang: LanguageCode
+): Promise<string | null> {
+  const source = getLanguageConfig(sourceLang);
+  const target = getLanguageConfig(targetLang);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
+
+  try {
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+      source.shortCode
+    )}&tl=${encodeURIComponent(target.shortCode)}&dt=t&q=${encodeURIComponent(text)}`;
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = (await res.json()) as unknown;
+    if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
+    const parts = (data[0] as unknown[])
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+      .join('')
+      .trim();
+    return parts || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function translateWithMyMemory(
   text: string,
   sourceLang: LanguageCode,
@@ -161,7 +192,7 @@ export async function POST(request: Request) {
       return NextResponse.json(exactMatch);
     }
 
-    // 2. Gemini API (client override or server env)
+    // 2. Gemini 2.5 Flash API (client override or server env)
     const geminiKey = body.clientKeys?.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
     if (geminiKey) {
       const translated = await translateWithGemini(text, sourceLang, targetLang, geminiKey);
@@ -179,13 +210,19 @@ export async function POST(request: Request) {
       }
     }
 
-    // 4. Zero-blocker free MyMemory API fallback
+    // 4. Free Google Translate fallback when no API key is configured
+    const googleFree = await translateWithGoogleFree(text, sourceLang, targetLang);
+    if (googleFree) {
+      return NextResponse.json({ translatedText: googleFree, engine: 'mymemory' });
+    }
+
+    // 5. Free MyMemory API fallback
     const freeTranslated = await translateWithMyMemory(text, sourceLang, targetLang);
     if (freeTranslated) {
       return NextResponse.json({ translatedText: freeTranslated, engine: 'mymemory' });
     }
 
-    // 5. Guaranteed offline dictionary/demo fallback
+    // 6. Guaranteed offline dictionary/demo fallback
     const fallback = offlineWordFallback(text, sourceLang, targetLang);
     return NextResponse.json(fallback);
   } catch {

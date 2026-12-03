@@ -8,6 +8,7 @@ import {
   getSpeechRecognitionConstructor,
   requestTranslate,
   speakTranslatedAudio,
+  unlockSpeechAudio,
   type BrowserSpeechRecognition,
 } from '@/lib/speech';
 import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
@@ -15,7 +16,7 @@ import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
 export type CallStatus = 'idle' | 'connecting' | 'waiting' | 'connected' | 'ended';
 
 interface SignalMessage {
-  type: 'offer' | 'answer' | 'ice-candidate' | 'peer-hello' | 'utterance' | 'call-end';
+  type: 'offer' | 'answer' | 'ice-candidate' | 'peer-hello' | 'peer-ack' | 'utterance' | 'call-end';
   senderId: string;
   targetId?: string;
   lang?: LanguageCode;
@@ -174,15 +175,19 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     async (msg: SignalMessage) => {
       if (!msg || msg.senderId === myPeerIdRef.current) return;
 
-      if (msg.type === 'peer-hello') {
+      if (msg.type === 'peer-hello' || msg.type === 'peer-ack') {
         remotePeerIdRef.current = msg.senderId;
         if (msg.lang) setPeerLang(msg.lang);
         setPeerConnected(true);
         setStatus('connected');
 
+        if (msg.type === 'peer-hello') {
+          sendSignal({ type: 'peer-ack', lang: myLangRef.current });
+        }
+
         const pc = ensurePeerConnection();
         // Tie-breaker: lexicographically larger peer ID creates the WebRTC offer
-        if (myPeerIdRef.current > msg.senderId) {
+        if (myPeerIdRef.current > msg.senderId && pc.signalingState === 'stable') {
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
           sendSignal({
@@ -455,12 +460,28 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   }, [isMuted]);
 
   const toggleCaptionMic = useCallback(() => {
+    unlockSpeechAudio();
     if (isListeningCaptions) {
       stopCaptionRecognition();
     } else {
       startCaptionRecognition();
     }
   }, [isListeningCaptions, startCaptionRecognition, stopCaptionRecognition]);
+
+  const updateMyLang = useCallback(
+    (nextLang: LanguageCode) => {
+      setMyLang(nextLang);
+      myLangRef.current = nextLang;
+      sendSignal({ type: 'peer-ack', lang: nextLang });
+      if (shouldKeepListeningRef.current) {
+        stopCaptionRecognition();
+        setTimeout(() => {
+          startCaptionRecognition();
+        }, 150);
+      }
+    },
+    [sendSignal, startCaptionRecognition, stopCaptionRecognition]
+  );
 
   useEffect(() => {
     return () => {
@@ -473,7 +494,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     roomId,
     myLang,
     peerLang,
-    setMyLang,
+    setMyLang: updateMyLang,
     setPeerLang,
     peerConnected,
     isMuted,

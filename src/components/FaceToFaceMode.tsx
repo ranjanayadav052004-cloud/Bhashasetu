@@ -21,6 +21,7 @@ import {
   getSpeechRecognitionConstructor,
   requestTranslate,
   speakTranslatedAudio,
+  unlockSpeechAudio,
   type BrowserSpeechRecognition,
 } from '@/lib/speech';
 import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
@@ -226,6 +227,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
   );
 
   const toggleMicButton = (lang: LanguageCode) => {
+    unlockSpeechAudio();
     if (activeMicLang === lang && !autoMode) {
       stopRecognition();
     } else {
@@ -235,6 +237,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
   };
 
   const toggleAutoMode = () => {
+    unlockSpeechAudio();
     if (autoMode) {
       setAutoMode(false);
       stopRecognition();
@@ -264,6 +267,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualInput.trim()) return;
+    unlockSpeechAudio();
     const text = manualInput;
     setManualInput('');
     await handleTranslateAndSpeak(text, manualLang);
@@ -454,12 +458,15 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
                 </span>
                 <button
                   type="button"
-                  onClick={() => void speakTranslatedAudio(msg.translatedText, msg.targetLang, prefs)}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-white/10 bg-slate-900/90 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-slate-800 active:scale-95"
-                  aria-label="Replay translation audio"
+                  onClick={() => {
+                    unlockSpeechAudio();
+                    void speakTranslatedAudio(msg.translatedText, msg.targetLang, prefs);
+                  }}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-400/30 bg-slate-900/95 px-3.5 py-1.5 text-xs font-extrabold text-amber-200 shadow-sm transition hover:bg-slate-800 active:scale-95"
+                  aria-label="Play translated audio"
                 >
                   <Volume2 className="h-4 w-4 text-amber-400" />
-                  सुनें / Dinle
+                  🔊 Play Audio
                 </button>
               </div>
 

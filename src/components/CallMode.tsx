@@ -32,7 +32,7 @@ import {
   saveContacts,
   subscribeContacts,
 } from '@/lib/storage';
-import { speakTranslatedAudio } from '@/lib/speech';
+import { isSpeechAudioUnlocked, speakTranslatedAudio, unlockSpeechAudio } from '@/lib/speech';
 import type { SavedContact, UserPreferences } from '@/types/bhashasetu';
 
 interface ContactPickerResult {
@@ -87,6 +87,7 @@ export function CallMode({
   const [isCallingPstn, setIsCallingPstn] = useState<boolean>(false);
   const [callTextInput, setCallTextInput] = useState<string>('');
   const [showDialpad, setShowDialpad] = useState<boolean>(false);
+  const [audioUnlocked, setAudioUnlocked] = useState<boolean>(() => isSpeechAudioUnlocked());
   const originUrl = useSyncExternalStore(
     emptySubscribe,
     () => window.location.origin,
@@ -186,12 +187,32 @@ export function CallMode({
 
   const handleStartWebRtcCall = useCallback(
     async (customRoom?: string) => {
+      unlockSpeechAudio();
+      setAudioUnlocked(true);
       const targetRoom = customRoom || roomInput || generateRoomId();
       setRoomInput(targetRoom);
       await call.joinRoom(targetRoom, myLang, calleeLang);
     },
     [call, calleeLang, myLang, roomInput]
   );
+
+  const handleStartLiveCallWithWhatsApp = useCallback(async () => {
+    unlockSpeechAudio();
+    setAudioUnlocked(true);
+    const freshRoom = generateRoomId();
+    setRoomInput(freshRoom);
+
+    const calleeMeta = getLanguageConfig(calleeLang);
+    const link = `${originUrl}/call/${encodeURIComponent(freshRoom)}?lang=${encodeURIComponent(calleeLang)}`;
+    const inviteText = [
+      `BhashaSetu Live Voice Translation Call (${calleeMeta.nativeName})`,
+      `Tap link in browser (No app download needed): ${link}`,
+    ].join('\n');
+    const waHref = `https://wa.me/?text=${encodeURIComponent(inviteText)}`;
+
+    window.open(waHref, '_blank', 'noopener,noreferrer');
+    await call.joinRoom(freshRoom, myLang, calleeLang);
+  }, [call, calleeLang, myLang, originUrl]);
 
   const handleDirectPstnCall = async () => {
     const cleanPhone = dialNumber.replace(/\s+/g, '');
@@ -240,6 +261,8 @@ export function CallMode({
   const handleCallTextSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!callTextInput.trim()) return;
+    unlockSpeechAudio();
+    setAudioUnlocked(true);
     const msg = callTextInput;
     setCallTextInput('');
     await call.sendLiveUtterance(msg);
@@ -342,6 +365,20 @@ export function CallMode({
           </div>
         </section>
 
+        {!audioUnlocked && (
+          <button
+            type="button"
+            onClick={() => {
+              unlockSpeechAudio();
+              setAudioUnlocked(true);
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl border border-amber-400/60 bg-gradient-to-r from-amber-500/25 to-orange-500/25 px-4 py-3 text-sm font-extrabold text-amber-200 shadow-md transition hover:from-amber-500/35 hover:to-orange-500/35"
+          >
+            <Volume2 className="h-5 w-5 text-amber-300" />
+            🔊 Tap to Enable Auto Voice Audio / आवाज़ चालू करें
+          </button>
+        )}
+
         {call.errorMsg && (
           <div className="rounded-xl border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
             {call.errorMsg}
@@ -381,11 +418,15 @@ export function CallMode({
                   </span>
                   <button
                     type="button"
-                    onClick={() => void speakTranslatedAudio(c.translatedText, c.targetLang, prefs)}
-                    className="rounded-lg bg-slate-900 px-2 py-1 text-[11px] font-bold text-white"
+                    onClick={() => {
+                      unlockSpeechAudio();
+                      setAudioUnlocked(true);
+                      void speakTranslatedAudio(c.translatedText, c.targetLang, prefs);
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-amber-400/30 bg-slate-900 px-3 py-1 text-xs font-extrabold text-amber-200 hover:bg-slate-800"
                   >
-                    <Volume2 className="inline h-3.5 w-3.5 mr-1 text-amber-400" />
-                    Play
+                    <Volume2 className="h-3.5 w-3.5 text-amber-400" />
+                    🔊 Play Audio
                   </button>
                 </div>
                 <p className="text-xl font-extrabold text-white">{c.translatedText}</p>
@@ -455,6 +496,16 @@ export function CallMode({
   // Pre-Call Setup: Contacts, Dialer, and 1-Tap WebRTC / WhatsApp Call Room
   return (
     <div className="flex flex-col gap-4 pb-4">
+      {/* Primary High-Contrast Live Translated Call CTA */}
+      <button
+        type="button"
+        onClick={() => void handleStartLiveCallWithWhatsApp()}
+        className="flex min-h-[64px] w-full items-center justify-center gap-2.5 rounded-[22px] border border-emerald-300/30 bg-gradient-to-r from-emerald-500 via-emerald-600 to-teal-600 px-4 py-4 text-center text-base font-black text-white shadow-xl shadow-emerald-600/30 transition hover:from-emerald-400 hover:to-teal-500 active:scale-[0.98]"
+      >
+        <MessageCircle className="h-6 w-6 shrink-0" />
+        <span>Start Live Translated Call (WhatsApp Link)</span>
+      </button>
+
       {/* 1-Tap Browser WebRTC Translated Call Card */}
       <section className="rounded-2xl border border-emerald-500/40 bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950/40 p-4 shadow-lg">
         <div className="flex items-start justify-between gap-2">
