@@ -51,24 +51,45 @@ async function browserGoogleTranslateFallback(
   sourceLang: LanguageCode,
   targetLang: LanguageCode
 ): Promise<string | null> {
+  const src = getLanguageConfig(sourceLang).shortCode;
+  const tgt = getLanguageConfig(targetLang).shortCode;
+
   try {
-    const src = getLanguageConfig(sourceLang).shortCode;
-    const tgt = getLanguageConfig(targetLang).shortCode;
     const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
       src
     )}&tl=${encodeURIComponent(tgt)}&dt=t&q=${encodeURIComponent(text)}`;
     const res = await fetch(url);
-    if (!res.ok) return null;
-    const data = (await res.json()) as unknown;
-    if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
-    const out = (data[0] as unknown[])
-      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
-      .join('')
-      .trim();
-    return out || null;
+    if (res.ok) {
+      const data = (await res.json()) as unknown;
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        const out = (data[0] as unknown[])
+          .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+          .join('')
+          .trim();
+        if (out) return out;
+      }
+    }
   } catch {
-    return null;
+    // Try MyMemory CORS fallback
   }
+
+  try {
+    const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${src}|${tgt}`;
+    const mmRes = await fetch(mmUrl);
+    if (mmRes.ok) {
+      const mmData = (await mmRes.json()) as {
+        responseStatus?: number;
+        responseData?: { translatedText?: string };
+      };
+      const out = mmData.responseData?.translatedText?.trim();
+      if (mmData.responseStatus === 200 && out && !out.toUpperCase().includes('MYMEMORY WARNING')) {
+        return out;
+      }
+    }
+  } catch {
+    // Fall through to offline dictionary
+  }
+  return null;
 }
 
 export async function requestTranslate(

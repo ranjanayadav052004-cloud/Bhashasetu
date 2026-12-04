@@ -131,37 +131,63 @@ async function translateWithGoogleFree(
   text: string,
   sourceLang: LanguageCode,
   targetLang: LanguageCode
-): Promise<string | null> {
+): Promise<{ text: string | null; error?: string }> {
   const source = getLanguageConfig(sourceLang);
   const target = getLanguageConfig(targetLang);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4500);
 
-  try {
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+  const endpoints = [
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
       source.shortCode
-    )}&tl=${encodeURIComponent(target.shortCode)}&dt=t&q=${encodeURIComponent(text)}`;
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) return null;
-    const data = (await res.json()) as unknown;
-    if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
-    const parts = (data[0] as unknown[])
-      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
-      .join('')
-      .trim();
-    return parts || null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
+    )}&tl=${encodeURIComponent(target.shortCode)}&dt=t&q=${encodeURIComponent(text)}`,
+    `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${encodeURIComponent(
+      source.shortCode
+    )}&tl=${encodeURIComponent(target.shortCode)}&q=${encodeURIComponent(text)}`,
+  ];
+
+  let lastErr = '';
+  for (const url of endpoints) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4500);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      });
+      if (!res.ok) {
+        lastErr = `google:HTTP_${res.status}`;
+        continue;
+      }
+      const data = (await res.json()) as unknown;
+      if (Array.isArray(data)) {
+        if (typeof data[0] === 'string') {
+          return { text: data[0].trim() };
+        }
+        if (Array.isArray(data[0])) {
+          const parts = (data[0] as unknown[])
+            .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+            .join('')
+            .trim();
+          if (parts) return { text: parts };
+        }
+      }
+      lastErr = 'google:empty';
+    } catch (err) {
+      lastErr = `google:${err instanceof Error ? err.message : 'err'}`;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
+  return { text: null, error: lastErr };
 }
 
 async function translateWithMyMemory(
   text: string,
   sourceLang: LanguageCode,
   targetLang: LanguageCode
-): Promise<string | null> {
+): Promise<{ text: string | null; error?: string }> {
   const source = getLanguageConfig(sourceLang);
   const target = getLanguageConfig(targetLang);
   const controller = new AbortController();
@@ -169,18 +195,27 @@ async function translateWithMyMemory(
 
   try {
     const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${source.shortCode}|${target.shortCode}`;
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) return null;
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'BhashaSetu/1.0',
+      },
+    });
+    if (!res.ok) return { text: null, error: `mm:HTTP_${res.status}` };
     const data = (await res.json()) as {
       responseStatus?: number;
       responseData?: { translatedText?: string };
     };
-    if (data.responseStatus !== 200) return null;
+    if (data.responseStatus !== 200) {
+      return { text: null, error: `mm:status_${data.responseStatus}` };
+    }
     const out = data.responseData?.translatedText?.trim();
-    if (!out || out.toUpperCase().includes('MYMEMORY WARNING')) return null;
-    return out;
-  } catch {
-    return null;
+    if (!out || out.toUpperCase().includes('MYMEMORY WARNING')) {
+      return { text: null, error: 'mm:rate_limit' };
+    }
+    return { text: out };
+  } catch (err) {
+    return { text: null, error: `mm:${err instanceof Error ? err.message : 'err'}` };
   } finally {
     clearTimeout(timeout);
   }
@@ -234,19 +269,24 @@ export async function POST(request: Request) {
 
     // 4. Free Google Translate fallback
     const googleFree = await translateWithGoogleFree(text, sourceLang, targetLang);
-    if (googleFree) {
-      return NextResponse.json({ translatedText: googleFree, engine: 'mymemory' });
+    if (googleFree.text) {
+      return NextResponse.json({ translatedText: googleFree.text, engine: 'mymemory' });
     }
 
     // 5. Free MyMemory API fallback
     const freeTranslated = await translateWithMyMemory(text, sourceLang, targetLang);
-    if (freeTranslated) {
-      return NextResponse.json({ translatedText: freeTranslated, engine: 'mymemory' });
+    if (freeTranslated.text) {
+      return NextResponse.json({ translatedText: freeTranslated.text, engine: 'mymemory' });
     }
 
     // 6. Guaranteed offline dictionary/demo fallback
     const fallback = offlineWordFallback(text, sourceLang, targetLang);
-    return NextResponse.json({ ...fallback, fallbackReason: geminiError ?? 'upstream_unavailable' });
+    return NextResponse.json({
+      ...fallback,
+      fallbackReason: [geminiError, googleFree.error, freeTranslated.error]
+        .filter(Boolean)
+        .join(' | '),
+    });
   } catch {
     return NextResponse.json({ error: 'Invalid translation request' }, { status: 400 });
   }
