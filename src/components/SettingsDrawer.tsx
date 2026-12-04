@@ -78,10 +78,10 @@ export function SettingsDrawer({
               </span>
               <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-semibold text-slate-200">
                 {prefs.apiKeys.geminiApiKey
-                  ? 'Gemini 2.5 Flash'
+                  ? 'Gemini 3.5 Flash-Lite'
                   : prefs.apiKeys.openaiApiKey
                     ? 'OpenAI GPT-4o-mini'
-                    : 'Zero-Blocker Free + Offline'}
+                    : 'Gemini AI / Free Fallback'}
               </span>
             </div>
             <div className="flex items-center justify-between text-sm">
