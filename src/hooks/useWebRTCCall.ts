@@ -2,14 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
-import { getLanguageConfig, type LanguageCode } from '@/config/languages';
+import { type LanguageCode } from '@/config/languages';
+import { transcribeAndTranslateAudioInBrowser } from '@/lib/geminiClient';
 import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabase';
 import {
-  getSpeechRecognitionConstructor,
   requestTranslate,
   speakTranslatedAudio,
   unlockSpeechAudio,
-  type BrowserSpeechRecognition,
+  warmBrowserVoices,
 } from '@/lib/speech';
 import { startVadRecorder, type VadController } from '@/lib/vadRecorder';
 import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
@@ -68,7 +68,8 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [remoteAudioMuted, setRemoteAudioMuted] = useState<boolean>(true);
   const [isVoiceActive, setIsVoiceActive] = useState<boolean>(false);
-  const [interimTranscript, setInterimTranscript] = useState<string>('');
+  const [isProcessingTurn, setIsProcessingTurn] = useState<boolean>(false);
+  const [aiStatusPill, setAiStatusPill] = useState<string>('');
   const [signalingMode, setSignalingMode] = useState<'supabase' | 'local-broadcast'>('local-broadcast');
   const [captions, setCaptions] = useState<ConversationEntry[]>([]);
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -81,10 +82,8 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
 
   const vadControllerRef = useRef<VadController | null>(null);
-  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
-  const serverSttUnavailableRef = useRef<boolean>(false);
-  const fallbackRecCooldownUntilRef = useRef<number>(0);
   const peerTranslatingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusPillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeTtsCountRef = useRef<number>(0);
   const isMutedRef = useRef<boolean>(false);
@@ -92,6 +91,10 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const prefsRef = useRef(prefs);
   const myLangRef = useRef(myLang);
   const peerLangRef = useRef(peerLang);
+
+  useEffect(() => {
+    warmBrowserVoices();
+  }, []);
 
   useEffect(() => {
     prefsRef.current = prefs;
@@ -117,6 +120,19 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     }
   }, [remoteAudioMuted, remoteAudioRef]);
 
+  const setTransientStatusPill = useCallback((text: string, ttlMs = 4000) => {
+    if (statusPillTimerRef.current) {
+      clearTimeout(statusPillTimerRef.current);
+      statusPillTimerRef.current = null;
+    }
+    setAiStatusPill(text);
+    if (ttlMs > 0 && text) {
+      statusPillTimerRef.current = setTimeout(() => {
+        setAiStatusPill('');
+      }, ttlMs);
+    }
+  }, []);
+
   const clearPeerTranslating = useCallback(() => {
     if (peerTranslatingTimerRef.current) {
       clearTimeout(peerTranslatingTimerRef.current);
@@ -138,38 +154,21 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     }
   }, []);
 
-  const stopFallbackSpeechRecognition = useCallback((abortImmediately = false) => {
-    setInterimTranscript('');
-    if (recognitionRef.current) {
-      try {
-        if (abortImmediately) {
-          recognitionRef.current.onresult = null;
-          recognitionRef.current.onend = null;
-          recognitionRef.current.abort();
-        } else {
-          recognitionRef.current.stop();
-        }
-      } catch {
-        // Ignore stop error
-      }
-      if (abortImmediately) {
-        recognitionRef.current = null;
-      }
-    }
-  }, []);
-
   const stopVad = useCallback(() => {
     if (vadControllerRef.current) {
       vadControllerRef.current.stop();
       vadControllerRef.current = null;
     }
     setIsVoiceActive(false);
-    stopFallbackSpeechRecognition(true);
-  }, [stopFallbackSpeechRecognition]);
+  }, []);
 
   const cleanupCallResources = useCallback(() => {
     stopVad();
     clearPeerTranslating();
+    if (statusPillTimerRef.current) {
+      clearTimeout(statusPillTimerRef.current);
+      statusPillTimerRef.current = null;
+    }
 
     if (pcRef.current) {
       pcRef.current.close();
@@ -192,6 +191,8 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     }
     remotePeerIdRef.current = null;
     activeTtsCountRef.current = 0;
+    setIsProcessingTurn(false);
+    setAiStatusPill('');
     setPeerConnected(false);
     setPeerCount(1);
   }, [clearPeerTranslating, stopVad]);
@@ -291,87 +292,18 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       const src = myLangRef.current;
       const tgt =
         peerLangRef.current === src ? (src === 'hi-IN' ? 'tr-TR' : 'hi-IN') : peerLangRef.current;
-      const result = await requestTranslate(clean, src, tgt, prefsRef.current);
-      emitTranslatedUtterance(clean, result.translatedText, src, tgt, result.engine);
+      setIsProcessingTurn(true);
+      setTransientStatusPill('Translating...', 0);
+      try {
+        const result = await requestTranslate(clean, src, tgt, prefsRef.current);
+        emitTranslatedUtterance(clean, result.translatedText, src, tgt, result.engine);
+        setTransientStatusPill(`Heard: "${clean.slice(0, 42)}${clean.length > 42 ? '…' : ''}"`, 3500);
+      } finally {
+        setIsProcessingTurn(false);
+      }
     },
-    [emitTranslatedUtterance, sendSignal]
+    [emitTranslatedUtterance, sendSignal, setTransientStatusPill]
   );
-
-  const startSingleFallbackSpeechTurn = useCallback(() => {
-    if (recognitionRef.current) return;
-    if (Date.now() < fallbackRecCooldownUntilRef.current) return;
-    const SR = getSpeechRecognitionConstructor();
-    if (!SR) return;
-
-    const rec = new SR();
-    rec.lang = getLanguageConfig(myLangRef.current).speechRecognitionLang;
-    rec.continuous = false;
-    rec.interimResults = true;
-    rec.maxAlternatives = 1;
-
-    let finalBuffer = '';
-    let interimBuffer = '';
-    let sentThisTurn = false;
-
-    const flush = () => {
-      if (sentThisTurn) return;
-      const combined = (finalBuffer || interimBuffer).trim();
-      if (combined) {
-        sentThisTurn = true;
-        void sendLiveUtterance(combined);
-      } else {
-        sendSignal({ type: 'speaking-stop' });
-      }
-    };
-
-    rec.onresult = (event) => {
-      if (
-        activeTtsCountRef.current > 0 ||
-        isMutedRef.current ||
-        (typeof window !== 'undefined' && window.speechSynthesis?.speaking)
-      ) {
-        return;
-      }
-
-      let latestInterim = '';
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        const item = event.results[i];
-        const transcript = item[0]?.transcript ?? '';
-        if (item.isFinal) {
-          finalBuffer += `${transcript} `;
-        } else {
-          latestInterim += transcript;
-        }
-      }
-      interimBuffer = latestInterim.trim();
-      setInterimTranscript((finalBuffer + interimBuffer).trim());
-
-      if (finalBuffer.trim() && !sentThisTurn) {
-        flush();
-      }
-    };
-
-    rec.onerror = () => {
-      setInterimTranscript('');
-      recognitionRef.current = null;
-      fallbackRecCooldownUntilRef.current = Date.now() + 1400;
-      sendSignal({ type: 'speaking-stop' });
-    };
-
-    rec.onend = () => {
-      setInterimTranscript('');
-      recognitionRef.current = null;
-      fallbackRecCooldownUntilRef.current = Date.now() + 900;
-      flush();
-    };
-
-    recognitionRef.current = rec;
-    try {
-      rec.start();
-    } catch {
-      recognitionRef.current = null;
-    }
-  }, [sendLiveUtterance, sendSignal]);
 
   const processRecordedVadAudio = useCallback(
     async (blob: Blob) => {
@@ -384,38 +316,82 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       const tgt =
         peerLangRef.current === src ? (src === 'hi-IN' ? 'tr-TR' : 'hi-IN') : peerLangRef.current;
 
-      const formData = new FormData();
-      const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
-      formData.append('audio', blob, `utterance.${ext}`);
-      formData.append('sourceLang', src);
-      formData.append('targetLang', tgt);
-      if (prefsRef.current.apiKeys.geminiApiKey.trim()) {
-        formData.append('geminiApiKey', prefsRef.current.apiKeys.geminiApiKey.trim());
-      }
+      setIsProcessingTurn(true);
+      setTransientStatusPill('Translating...', 0);
 
       try {
-        const res = await fetch('/api/voice-turn', {
+        // 1. Direct browser-to-Gemini multimodal audio call (bypasses Render geo-block)
+        const directRes = await transcribeAndTranslateAudioInBrowser({
+          blob,
+          sourceLang: src,
+          targetLang: tgt,
+          autoDetectPair: false,
+          prefs: prefsRef.current,
+        });
+
+        if (directRes.ok) {
+          if (!directRes.originalText) {
+            sendSignal({ type: 'speaking-stop' });
+            setTransientStatusPill('', 0);
+            return;
+          }
+
+          const heardPreview = directRes.originalText.slice(0, 42);
+          setTransientStatusPill(
+            `Heard: "${heardPreview}${directRes.originalText.length > 42 ? '…' : ''}"`,
+            3500
+          );
+
+          if (directRes.translatedText) {
+            emitTranslatedUtterance(
+              directRes.originalText,
+              directRes.translatedText,
+              src,
+              tgt,
+              'gemini'
+            );
+          } else {
+            await sendLiveUtterance(directRes.originalText);
+          }
+          return;
+        }
+
+        // 2. Fallback to /api/voice-turn if direct browser Gemini call failed
+        const formData = new FormData();
+        const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+        formData.append('audio', blob, `utterance.${ext}`);
+        formData.append('sourceLang', src);
+        formData.append('targetLang', tgt);
+        if (prefsRef.current.apiKeys.geminiApiKey.trim()) {
+          formData.append('geminiApiKey', prefsRef.current.apiKeys.geminiApiKey.trim());
+        }
+
+        const srvRes = await fetch('/api/voice-turn', {
           method: 'POST',
           body: formData,
         });
-        const data = (await res.json()) as {
+        const srvData = (await srvRes.json()) as {
           ok?: boolean;
-          fallback?: string;
           originalText?: string;
           transcript?: string;
           translatedText?: string;
+          reason?: string;
           engine?: ConversationEntry['engine'];
         };
 
-        const rawText = (data.originalText ?? data.transcript ?? '').trim();
-        if (data.ok && rawText) {
-          if (data.translatedText?.trim()) {
+        const rawText = (srvData.originalText ?? srvData.transcript ?? '').trim();
+        if (srvData.ok && rawText) {
+          setTransientStatusPill(
+            `Heard: "${rawText.slice(0, 42)}${rawText.length > 42 ? '…' : ''}"`,
+            3500
+          );
+          if (srvData.translatedText?.trim()) {
             emitTranslatedUtterance(
               rawText,
-              data.translatedText.trim(),
+              srvData.translatedText.trim(),
               src,
               tgt,
-              data.engine ?? 'gemini'
+              srvData.engine ?? 'gemini'
             );
           } else {
             await sendLiveUtterance(rawText);
@@ -423,33 +399,35 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
           return;
         }
 
-        if (data.fallback === 'browser_speech') {
-          serverSttUnavailableRef.current = true;
-          startSingleFallbackSpeechTurn();
-        } else {
-          sendSignal({ type: 'speaking-stop' });
-        }
-      } catch {
-        serverSttUnavailableRef.current = true;
-        startSingleFallbackSpeechTurn();
+        sendSignal({ type: 'speaking-stop' });
+        setTransientStatusPill(
+          `AI Notice: ${directRes.error || srvData.reason || 'Audio unclear'}`,
+          4000
+        );
+      } catch (err) {
+        sendSignal({ type: 'speaking-stop' });
+        const msg = err instanceof Error ? err.message : 'Network error';
+        setTransientStatusPill(`AI Notice: ${msg}`, 4000);
+      } finally {
+        setIsProcessingTurn(false);
       }
     },
-    [emitTranslatedUtterance, sendLiveUtterance, sendSignal, startSingleFallbackSpeechTurn]
+    [emitTranslatedUtterance, sendLiveUtterance, sendSignal, setTransientStatusPill]
   );
 
   const startPersistentVad = useCallback(
     (stream: MediaStream) => {
       stopVad();
 
+      // Pure MediaRecorder + AnalyserNode VAD (600ms pause flush, zero SpeechRecognition)
       vadControllerRef.current = startVadRecorder({
         stream,
-        silenceStopMs: 450,
-        maxUtteranceMs: 3500,
+        silenceStopMs: 600,
+        maxUtteranceMs: 3800,
         shouldPause: () =>
           isMutedRef.current ||
           activeTtsCountRef.current > 0 ||
           (typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking)),
-        isServerSttUnavailable: () => serverSttUnavailableRef.current,
         onVoiceActivity: (active) => {
           setIsVoiceActive(active);
           if (active) {
@@ -459,21 +437,9 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         onUtteranceRecorded: (blob) => {
           void processRecordedVadAudio(blob);
         },
-        onFallbackSpeechStart: () => {
-          startSingleFallbackSpeechTurn();
-        },
-        onFallbackSpeechPause: () => {
-          stopFallbackSpeechRecognition(true);
-        },
       });
     },
-    [
-      processRecordedVadAudio,
-      sendSignal,
-      startSingleFallbackSpeechTurn,
-      stopFallbackSpeechRecognition,
-      stopVad,
-    ]
+    [processRecordedVadAudio, sendSignal, stopVad]
   );
 
   const handleIncomingSignal = useCallback(
@@ -591,7 +557,6 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
 
         if (prefsRef.current.autoSpeak) {
           activeTtsCountRef.current += 1;
-          stopFallbackSpeechRecognition(true);
           try {
             await speakTranslatedAudio(displayTranslated, finalTarget, prefsRef.current, {
               interrupt: false,
@@ -611,7 +576,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         setStatus('waiting');
       }
     },
-    [clearPeerTranslating, ensurePeerConnection, sendSignal, stopFallbackSpeechRecognition]
+    [clearPeerTranslating, ensurePeerConnection, sendSignal]
   );
 
   const joinRoom = useCallback(
@@ -749,9 +714,8 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
           joinedAt: Date.now(),
         });
       }
-      stopFallbackSpeechRecognition(true);
     },
-    [sendSignal, stopFallbackSpeechRecognition]
+    [sendSignal]
   );
 
   useEffect(() => {
@@ -773,7 +737,8 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     isMuted,
     remoteAudioMuted,
     isVoiceActive,
-    interimTranscript,
+    isProcessingTurn,
+    aiStatusPill,
     signalingMode,
     captions,
     errorMsg,

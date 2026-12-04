@@ -16,6 +16,7 @@ import {
   SUPPORTED_LANGUAGES,
   type LanguageCode,
 } from '@/config/languages';
+import { transcribeAndTranslateAudioInBrowser } from '@/lib/geminiClient';
 import {
   requestTranslate,
   speakTranslatedAudio,
@@ -196,6 +197,44 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       const timeout = setTimeout(() => controller.abort(), 5000);
 
       try {
+        // 1. Try direct browser-to-Gemini multimodal call first (bypasses Render server geo-block)
+        const directRes = await transcribeAndTranslateAudioInBrowser({
+          blob,
+          sourceLang: a,
+          targetLang: b,
+          autoDetectPair: true,
+          prefs: prefsRef.current,
+        });
+
+        if (directRes.ok) {
+          if (!directRes.originalText) {
+            return;
+          }
+          const detected =
+            directRes.detectedLang === a || directRes.detectedLang === b
+              ? directRes.detectedLang
+              : detectSpokenLanguageBetweenPair(
+                  directRes.originalText,
+                  a,
+                  b,
+                  autoTurnLangRef.current
+                );
+          const target = detected === a ? b : a;
+          if (directRes.translatedText) {
+            await appendAndSpeakTranslation(
+              directRes.originalText,
+              directRes.translatedText,
+              detected,
+              target,
+              'gemini'
+            );
+          } else {
+            await handleTranslateAndSpeak(directRes.originalText, detected);
+          }
+          return;
+        }
+
+        // 2. Fallback to /api/voice-turn
         const res = await fetch('/api/voice-turn', {
           method: 'POST',
           body: formData,

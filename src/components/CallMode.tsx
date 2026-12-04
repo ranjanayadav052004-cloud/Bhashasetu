@@ -389,11 +389,11 @@ export function CallMode({
 
         {/* Center: Large Readable Dual-Language Subtitles */}
         <section className="flex-1 space-y-3 overflow-y-auto rounded-2xl border border-white/10 bg-slate-950/60 p-3.5 min-h-[260px] backdrop-blur-md">
-          <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-400">
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2 text-xs text-slate-400">
             <span className="flex items-center gap-2 font-bold">
               <span
                 className={`h-2 w-2 rounded-full ${
-                  call.peerTranslating
+                  call.peerTranslating || call.isProcessingTurn
                     ? 'bg-sky-400 animate-ping'
                     : call.isMuted
                       ? 'bg-red-400'
@@ -402,7 +402,7 @@ export function CallMode({
                         : 'bg-emerald-500/70'
                 }`}
               />
-              {call.peerTranslating
+              {call.isProcessingTurn || call.peerTranslating
                 ? 'Translating...'
                 : call.isMuted
                   ? 'माइक बंद / Mic Muted'
@@ -410,13 +410,20 @@ export function CallMode({
                     ? 'सुन रहा हूँ... / Speaking...'
                     : 'हैंड्स-फ़्री चालू / Hands-Free Ready'}
             </span>
-            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-400">
-              <Radio className="h-3 w-3 text-emerald-400" />
-              {call.signalingMode === 'supabase' ? 'Live' : 'Local'}
-            </span>
+            <div className="flex items-center gap-2">
+              {call.aiStatusPill && (
+                <span className="max-w-[180px] truncate rounded-full border border-sky-400/30 bg-sky-950/60 px-2 py-0.5 text-[10px] font-bold text-sky-200">
+                  {call.aiStatusPill}
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-400">
+                <Radio className="h-3 w-3 text-emerald-400" />
+                {call.signalingMode === 'supabase' ? 'Live' : 'Local'}
+              </span>
+            </div>
           </div>
 
-          {call.captions.length === 0 && !call.interimTranscript && (
+          {call.captions.length === 0 && (
             <div className="py-12 text-center text-base font-bold text-slate-300">
               सीधे बोलिए — अपने आप अनुवाद होगा।
               <div className="mt-1.5 text-xs font-medium text-slate-400">
@@ -467,11 +474,6 @@ export function CallMode({
             );
           })}
 
-          {call.interimTranscript && (
-            <div className="rounded-2xl border border-dashed border-amber-400/50 bg-amber-950/25 p-3 text-base font-semibold text-amber-200">
-              {call.interimTranscript}...
-            </div>
-          )}
         </section>
 
         {/* Subtle 1-Line Text Input for Noisy Environments */}

@@ -2,50 +2,6 @@ import { getLanguageConfig, type LanguageCode } from '@/config/languages';
 import { offlineWordFallback } from '@/lib/translator';
 import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
 
-export interface BrowserSpeechRecognitionEvent {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: {
-      isFinal: boolean;
-      0: {
-        transcript: string;
-        confidence: number;
-      };
-    };
-  };
-}
-
-export interface BrowserSpeechRecognitionErrorEvent {
-  error: string;
-  message?: string;
-}
-
-export interface BrowserSpeechRecognition {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  maxAlternatives: number;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
-  onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
-  onend: (() => void) | null;
-  onstart: (() => void) | null;
-}
-
-type SpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
-
-export function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null {
-  if (typeof window === 'undefined') return null;
-  const win = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionConstructor;
-    webkitSpeechRecognition?: SpeechRecognitionConstructor;
-  };
-  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
-}
-
 async function browserGoogleTranslateFallback(
   text: string,
   sourceLang: LanguageCode,
@@ -140,8 +96,30 @@ let activeAudioElement: HTMLAudioElement | null = null;
 let activeUtteranceRef: SpeechSynthesisUtterance | null = null;
 let audioUnlocked = false;
 let persistentAudioCtx: AudioContext | null = null;
+let cachedVoices: SpeechSynthesisVoice[] = [];
+let voicesWarmed = false;
 // Sequential playback queue so rolling phrases play cleanly without dropping or overlapping
 let ttsPlaybackChain: Promise<void> = Promise.resolve();
+
+/**
+ * Eagerly warm speechSynthesis.getVoices() on page load so Android Chrome has voices ready
+ * without delaying or dropping the first translated utterance.
+ */
+export function warmBrowserVoices(): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window) || voicesWarmed) return;
+  voicesWarmed = true;
+  const synth = window.speechSynthesis;
+  const refresh = () => {
+    const list = synth.getVoices();
+    if (list.length > 0) cachedVoices = list;
+  };
+  refresh();
+  synth.addEventListener?.('voiceschanged', refresh);
+}
+
+if (typeof window !== 'undefined') {
+  warmBrowserVoices();
+}
 
 /**
  * Must be called synchronously inside a user tap/click handler on Android Chrome & iOS Safari
@@ -150,9 +128,11 @@ let ttsPlaybackChain: Promise<void> = Promise.resolve();
 export function unlockSpeechAudio(): boolean {
   if (typeof window === 'undefined') return false;
   try {
+    warmBrowserVoices();
     if ('speechSynthesis' in window) {
       const synth = window.speechSynthesis;
-      synth.getVoices();
+      const list = synth.getVoices();
+      if (list.length > 0) cachedVoices = list;
       if (synth.paused) {
         synth.resume();
       }
@@ -188,9 +168,15 @@ export function isSpeechAudioUnlocked(): boolean {
   return audioUnlocked;
 }
 
-function loadVoicesWithWait(synth: SpeechSynthesis): Promise<SpeechSynthesisVoice[]> {
-  const existing = synth.getVoices();
-  if (existing.length > 0) return Promise.resolve(existing);
+function getAvailableVoicesQuick(synth: SpeechSynthesis): Promise<SpeechSynthesisVoice[]> {
+  const immediate = synth.getVoices();
+  if (immediate.length > 0) {
+    cachedVoices = immediate;
+    return Promise.resolve(immediate);
+  }
+  if (cachedVoices.length > 0) {
+    return Promise.resolve(cachedVoices);
+  }
 
   return new Promise((resolve) => {
     let settled = false;
@@ -198,10 +184,13 @@ function loadVoicesWithWait(synth: SpeechSynthesis): Promise<SpeechSynthesisVoic
       if (settled) return;
       settled = true;
       synth.removeEventListener?.('voiceschanged', finish);
-      resolve(synth.getVoices());
+      const list = synth.getVoices();
+      if (list.length > 0) cachedVoices = list;
+      resolve(cachedVoices);
     };
     synth.addEventListener?.('voiceschanged', finish);
-    setTimeout(finish, 250);
+    // Short 80ms wait so Android never drops or stalls waiting for voiceschanged
+    setTimeout(finish, 80);
   });
 }
 
@@ -238,7 +227,7 @@ export async function speakWithBrowserTts(
   }
 
   const synth = window.speechSynthesis;
-  const voices = await loadVoicesWithWait(synth);
+  const voices = await getAvailableVoicesQuick(synth);
 
   await new Promise<void>((resolve) => {
     let finished = false;
@@ -287,7 +276,7 @@ export async function speakWithBrowserTts(
       setTimeout(done, 12000);
     };
 
-    setTimeout(startSpeak, interrupt ? 45 : 15);
+    setTimeout(startSpeak, interrupt ? 40 : 10);
   });
 }
 
