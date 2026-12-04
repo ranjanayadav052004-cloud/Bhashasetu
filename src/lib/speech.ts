@@ -46,6 +46,31 @@ export function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor 
   return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
 }
 
+async function browserGoogleTranslateFallback(
+  text: string,
+  sourceLang: LanguageCode,
+  targetLang: LanguageCode
+): Promise<string | null> {
+  try {
+    const src = getLanguageConfig(sourceLang).shortCode;
+    const tgt = getLanguageConfig(targetLang).shortCode;
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+      src
+    )}&tl=${encodeURIComponent(tgt)}&dt=t&q=${encodeURIComponent(text)}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = (await res.json()) as unknown;
+    if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
+    const out = (data[0] as unknown[])
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+      .join('')
+      .trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function requestTranslate(
   text: string,
   sourceLang: LanguageCode,
@@ -66,23 +91,27 @@ export async function requestTranslate(
         },
       }),
     });
-    if (!res.ok) {
-      return offlineWordFallback(text, sourceLang, targetLang);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        translatedText?: string;
+        engine?: ConversationEntry['engine'];
+      };
+      if (data.translatedText && data.engine !== 'offline-fallback') {
+        return {
+          translatedText: data.translatedText,
+          engine: data.engine ?? 'gemini',
+        };
+      }
     }
-    const data = (await res.json()) as {
-      translatedText?: string;
-      engine?: ConversationEntry['engine'];
-    };
-    if (!data.translatedText) {
-      return offlineWordFallback(text, sourceLang, targetLang);
-    }
-    return {
-      translatedText: data.translatedText,
-      engine: data.engine ?? 'offline-fallback',
-    };
   } catch {
-    return offlineWordFallback(text, sourceLang, targetLang);
+    // Fall through to browser CORS fallback
   }
+
+  const browserFree = await browserGoogleTranslateFallback(text, sourceLang, targetLang);
+  if (browserFree) {
+    return { translatedText: browserFree, engine: 'mymemory' };
+  }
+  return offlineWordFallback(text, sourceLang, targetLang);
 }
 
 let activeAudioElement: HTMLAudioElement | null = null;

@@ -1,6 +1,14 @@
+import dns from 'node:dns';
 import { NextResponse } from 'next/server';
 import { getLanguageConfig, isSupportedLanguage, type LanguageCode } from '@/config/languages';
 import { matchOfflineTranslation, offlineWordFallback } from '@/lib/translator';
+
+// Ensure Node prefers IPv4 on cloud containers where IPv6 egress may stall
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore if unsupported
+}
 
 interface TranslateRequestBody {
   text?: string;
@@ -17,7 +25,7 @@ async function translateWithGemini(
   sourceLang: LanguageCode,
   targetLang: LanguageCode,
   apiKey: string
-): Promise<string | null> {
+): Promise<{ text: string | null; error?: string }> {
   const source = getLanguageConfig(sourceLang);
   const target = getLanguageConfig(targetLang);
 
@@ -28,6 +36,7 @@ async function translateWithGemini(
     `Utterance: """${text}"""`,
   ].join('\n');
 
+  let lastError = '';
   for (const model of ['gemini-3.5-flash-lite', 'gemini-2.5-flash']) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
@@ -49,19 +58,26 @@ async function translateWithGemini(
         }
       );
 
-      if (!res.ok) continue;
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        lastError = `${model}:HTTP_${res.status}:${errBody.slice(0, 120)}`;
+        if (res.status === 404) continue;
+        return { text: null, error: lastError };
+      }
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
       const out = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (out) return out;
-    } catch {
-      // Try next Gemini model
+      if (out) return { text: out };
+      lastError = `${model}:empty_candidate`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'fetch_error';
+      lastError = `${model}:${msg}`;
     } finally {
       clearTimeout(timeout);
     }
   }
-  return null;
+  return { text: null, error: lastError };
 }
 
 async function translateWithOpenAI(
@@ -194,13 +210,17 @@ export async function POST(request: Request) {
       return NextResponse.json(exactMatch);
     }
 
-    // 2. Gemini 2.5 Flash API (client override or server env)
+    let geminiError: string | undefined;
+
+    // 2. Gemini 3.5 Flash-Lite API (client override or server env)
     const geminiKey = body.clientKeys?.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
     if (geminiKey) {
-      const translated = await translateWithGemini(text, sourceLang, targetLang, geminiKey);
-      if (translated) {
-        return NextResponse.json({ translatedText: translated, engine: 'gemini' });
+      const geminiRes = await translateWithGemini(text, sourceLang, targetLang, geminiKey);
+      if (geminiRes.text) {
+        return NextResponse.json({ translatedText: geminiRes.text, engine: 'gemini' });
       }
+      geminiError = geminiRes.error;
+      console.error('[translate] gemini failed:', geminiError);
     }
 
     // 3. OpenAI API (client override or server env)
@@ -212,7 +232,7 @@ export async function POST(request: Request) {
       }
     }
 
-    // 4. Free Google Translate fallback when no API key is configured
+    // 4. Free Google Translate fallback
     const googleFree = await translateWithGoogleFree(text, sourceLang, targetLang);
     if (googleFree) {
       return NextResponse.json({ translatedText: googleFree, engine: 'mymemory' });
@@ -226,7 +246,7 @@ export async function POST(request: Request) {
 
     // 6. Guaranteed offline dictionary/demo fallback
     const fallback = offlineWordFallback(text, sourceLang, targetLang);
-    return NextResponse.json(fallback);
+    return NextResponse.json({ ...fallback, fallbackReason: geminiError ?? 'upstream_unavailable' });
   } catch {
     return NextResponse.json({ error: 'Invalid translation request' }, { status: 400 });
   }
