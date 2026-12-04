@@ -10,6 +10,9 @@ try {
   // Ignore if unsupported
 }
 
+// Cache geo-restriction detection so subsequent calls don't waste latency on blocked regions
+let geminiRegionBlocked = false;
+
 interface TranslateRequestBody {
   text?: string;
   sourceLang?: string;
@@ -26,6 +29,10 @@ async function translateWithGemini(
   targetLang: LanguageCode,
   apiKey: string
 ): Promise<{ text: string | null; error?: string }> {
+  if (geminiRegionBlocked) {
+    return { text: null, error: 'gemini:region_blocked_cached' };
+  }
+
   const source = getLanguageConfig(sourceLang);
   const target = getLanguageConfig(targetLang);
 
@@ -39,7 +46,7 @@ async function translateWithGemini(
   let lastError = '';
   for (const model of ['gemini-3.5-flash-lite', 'gemini-2.5-flash']) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const timeout = setTimeout(() => controller.abort(), 2500);
 
     try {
       const res = await fetch(
@@ -61,9 +68,14 @@ async function translateWithGemini(
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
         lastError = `${model}:HTTP_${res.status}:${errBody.slice(0, 120)}`;
+        if (res.status === 400 && errBody.includes('location is not supported')) {
+          geminiRegionBlocked = true;
+          return { text: null, error: lastError };
+        }
         if (res.status === 404) continue;
         return { text: null, error: lastError };
       }
+
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
@@ -90,7 +102,7 @@ async function translateWithOpenAI(
   const target = getLanguageConfig(targetLang);
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeout = setTimeout(() => controller.abort(), 3000);
 
   try {
     const res = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -136,18 +148,18 @@ async function translateWithGoogleFree(
   const target = getLanguageConfig(targetLang);
 
   const endpoints = [
-    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
-      source.shortCode
-    )}&tl=${encodeURIComponent(target.shortCode)}&dt=t&q=${encodeURIComponent(text)}`,
     `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${encodeURIComponent(
       source.shortCode
     )}&tl=${encodeURIComponent(target.shortCode)}&q=${encodeURIComponent(text)}`,
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+      source.shortCode
+    )}&tl=${encodeURIComponent(target.shortCode)}&dt=t&q=${encodeURIComponent(text)}`,
   ];
 
   let lastErr = '';
   for (const url of endpoints) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4500);
+    const timeout = setTimeout(() => controller.abort(), 2500);
     try {
       const res = await fetch(url, {
         signal: controller.signal,
@@ -191,7 +203,7 @@ async function translateWithMyMemory(
   const source = getLanguageConfig(sourceLang);
   const target = getLanguageConfig(targetLang);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4500);
+  const timeout = setTimeout(() => controller.abort(), 2500);
 
   try {
     const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${source.shortCode}|${target.shortCode}`;
@@ -247,7 +259,7 @@ export async function POST(request: Request) {
 
     let geminiError: string | undefined;
 
-    // 2. Gemini 3.5 Flash-Lite API (client override or server env)
+    // 2. Gemini API with strict 2.5s timeout (skipped if geo-blocked on host region)
     const geminiKey = body.clientKeys?.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
     if (geminiKey) {
       const geminiRes = await translateWithGemini(text, sourceLang, targetLang, geminiKey);
@@ -255,7 +267,6 @@ export async function POST(request: Request) {
         return NextResponse.json({ translatedText: geminiRes.text, engine: 'gemini' });
       }
       geminiError = geminiRes.error;
-      console.error('[translate] gemini failed:', geminiError);
     }
 
     // 3. OpenAI API (client override or server env)
@@ -279,7 +290,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ translatedText: freeTranslated.text, engine: 'mymemory' });
     }
 
-    // 6. Guaranteed offline dictionary/demo fallback
+    // 6. Guaranteed offline dictionary/demo fallback (client automatically runs browser CORS translation)
     const fallback = offlineWordFallback(text, sourceLang, targetLang);
     return NextResponse.json({
       ...fallback,

@@ -271,13 +271,13 @@ export function CallMode({
 
   const isInCall = call.status === 'connecting' || call.status === 'waiting' || call.status === 'connected';
 
-  // Active Call Screen
+  // Active Call Screen (Clean, minimal native-phone layout)
   if (isInCall) {
-    const myCfg = getLanguageConfig(call.myLang);
-    const peerCfg = getLanguageConfig(call.peerLang);
+    const isPeerReady = call.peerConnected || call.peerCount >= 2;
+    const displayCount = isPeerReady ? Math.max(2, call.peerCount) : 1;
 
     return (
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-1 flex-col gap-3">
         <audio
           ref={remoteAudioRef}
           autoPlay
@@ -286,92 +286,87 @@ export function CallMode({
           className="hidden"
         />
 
-        {/* Call Header Card */}
-        <section className="rounded-2xl border border-emerald-500/40 bg-gradient-to-br from-slate-900 to-emerald-950/50 p-4 shadow-xl">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`h-3 w-3 rounded-full ${
-                    call.peerConnected
-                      ? 'bg-emerald-400 animate-pulse'
-                      : 'bg-amber-400 animate-ping'
-                  }`}
-                />
-                <span className="text-sm font-extrabold text-white">
-                  Room: {call.roomId}
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-slate-300">
-                {call.peerConnected
-                  ? `जुड़ गया / Connected (${myCfg.flag} ↔ ${peerCfg.flag})`
-                  : 'दूसरे व्यक्ति के जुड़ने का इंतज़ार... / Waiting for peer to join link...'}
-              </p>
+        {/* Minimal Top Bar: Connection Badge, My Language Dropdown, Original Voice Toggle */}
+        <section className="rounded-2xl border border-white/10 bg-slate-950/75 p-3 shadow-lg backdrop-blur-md">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* Connection Badge */}
+            <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-slate-900/90 px-3 py-1.5 text-xs font-extrabold">
+              <span
+                className={`h-2.5 w-2.5 rounded-full ${
+                  isPeerReady ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-ping'
+                }`}
+              />
+              <span className={isPeerReady ? 'text-emerald-300' : 'text-amber-200'}>
+                {isPeerReady ? `Connected (${displayCount}/2)` : `Waiting (${displayCount}/2)`}
+              </span>
             </div>
-            <span className="inline-flex items-center gap-1 rounded-full bg-slate-950/80 px-2.5 py-1 text-[11px] font-bold text-slate-300">
-              <Radio className="h-3.5 w-3.5 text-emerald-400" />
-              {call.signalingMode === 'supabase' ? 'Supabase' : 'Local Demo'}
-            </span>
-          </div>
 
-          {/* Language selectors inside active call */}
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            <div className="rounded-xl bg-slate-950/70 p-2">
-              <label className="block text-[10px] font-bold uppercase text-slate-400">
-                मेरी भाषा / My Language
-              </label>
-              <select
-                value={call.myLang}
-                onChange={(e) => call.setMyLang(e.target.value as LanguageCode)}
-                className="mt-0.5 w-full bg-transparent text-sm font-bold text-white focus:outline-none"
-              >
-                {SUPPORTED_LANGUAGES.map((l) => (
-                  <option key={l.id} value={l.id} className="bg-slate-900">
-                    {l.flag} {l.nativeName}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="rounded-xl bg-slate-950/70 p-2">
-              <label className="block text-[10px] font-bold uppercase text-slate-400">
-                सामने वाले की भाषा / Peer
-              </label>
-              <select
-                value={call.peerLang}
-                onChange={(e) => call.setPeerLang(e.target.value as LanguageCode)}
-                className="mt-0.5 w-full bg-transparent text-sm font-bold text-white focus:outline-none"
-              >
-                {SUPPORTED_LANGUAGES.map((l) => (
-                  <option key={l.id} value={l.id} className="bg-slate-900">
-                    {l.flag} {l.nativeName}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+            {/* Clean Language Dropdown */}
+            <select
+              aria-label="My call language"
+              value={call.myLang}
+              onChange={(e) => call.setMyLang(e.target.value as LanguageCode)}
+              className="min-h-[36px] rounded-full border border-white/10 bg-slate-900 px-3 py-1 text-xs font-extrabold text-white focus:border-orange-500 focus:outline-none"
+            >
+              {SUPPORTED_LANGUAGES.map((l) => (
+                <option key={l.id} value={l.id} className="bg-slate-900">
+                  {l.countryCode} • {l.nativeName}
+                </option>
+              ))}
+            </select>
 
-          {/* Share Link Bar inside call */}
-          <div className="mt-3 flex flex-wrap gap-2">
+            {/* Subtle Original Voice Toggle (muted by default) */}
             <button
               type="button"
-              onClick={handleCopyShareLink}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-slate-800 px-3 py-2 text-xs font-bold text-white hover:bg-slate-700"
+              onClick={call.toggleRemoteAudio}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold transition ${
+                call.remoteAudioMuted
+                  ? 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                  : 'border-sky-400/50 bg-sky-600/30 text-sky-200'
+              }`}
+              title="Toggle raw peer voice pass-through"
             >
-              {copiedLink ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
-              {copiedLink ? 'लिंक कॉपी हुआ / Copied' : 'लिंक कॉपी / Copy Link'}
+              {call.remoteAudioMuted ? (
+                <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5 text-sky-300" />
+              )}
+              <span>Original Voice</span>
             </button>
-            <a
-              href={whatsappShareHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-green-600 px-3 py-2 text-xs font-bold text-white hover:bg-green-500"
-            >
-              <MessageCircle className="h-4 w-4" />
-              WhatsApp Share
-            </a>
           </div>
+
+          {/* Compact Share Bar only while waiting for peer (1/2) */}
+          {!isPeerReady && (
+            <div className="mt-2.5 flex items-center gap-2 border-t border-white/10 pt-2.5">
+              <span className="font-mono text-[11px] font-bold text-slate-400">
+                {call.roomId}
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyShareLink}
+                className="flex flex-1 items-center justify-center gap-1 rounded-xl bg-slate-800 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-slate-700"
+              >
+                {copiedLink ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedLink ? 'Copied' : 'Copy Link'}
+              </button>
+              <a
+                href={whatsappShareHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex flex-1 items-center justify-center gap-1 rounded-xl bg-green-600 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-green-500"
+              >
+                <MessageCircle className="h-3.5 w-3.5" />
+                WhatsApp
+              </a>
+            </div>
+          )}
         </section>
 
+        {/* Single Large Clear Audio Unlock Button for Mobile Browsers */}
         {!audioUnlocked && (
           <button
             type="button"
@@ -379,31 +374,11 @@ export function CallMode({
               unlockSpeechAudio();
               setAudioUnlocked(true);
             }}
-            className="flex w-full items-center justify-center gap-2 rounded-2xl border border-amber-400/60 bg-gradient-to-r from-amber-500/25 to-orange-500/25 px-4 py-3 text-sm font-extrabold text-amber-200 shadow-md transition hover:from-amber-500/35 hover:to-orange-500/35"
+            className="flex min-h-[60px] w-full items-center justify-center gap-2.5 rounded-2xl border border-amber-400/60 bg-gradient-to-r from-amber-500/30 via-orange-500/30 to-emerald-500/30 px-4 py-3.5 text-base font-black text-white shadow-lg transition hover:brightness-110 active:scale-[0.98]"
           >
-            <Volume2 className="h-5 w-5 text-amber-300" />
-            🔊 Tap to Enable Auto Voice Audio / आवाज़ चालू करें
+            <Volume2 className="h-6 w-6 text-amber-300" />
+            <span>🔊 आवाज़ चालू करें / Tap to Enable Speaker</span>
           </button>
-        )}
-
-        {call.isListeningCaptions && (
-          <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-400/50 bg-amber-950/45 px-3.5 py-2.5 text-sm text-amber-200">
-            <div className="flex items-center gap-2 font-bold">
-              <span className="h-2.5 w-2.5 animate-ping rounded-full bg-amber-400" />
-              <span>
-                {call.interimTranscript
-                  ? `${call.interimTranscript}...`
-                  : `${myCfg.countryCode} Listening... (${myCfg.listeningText})`}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={call.toggleCaptionMic}
-              className="rounded-xl bg-slate-950/90 px-3 py-1 text-xs font-bold text-white"
-            >
-              Send
-            </button>
-          </div>
         )}
 
         {call.errorMsg && (
@@ -412,17 +387,36 @@ export function CallMode({
           </div>
         )}
 
-        {/* Live Dual-Language Call Captions */}
-        <section className="flex-1 space-y-2.5 overflow-y-auto rounded-2xl border border-slate-800 bg-slate-950/80 p-3 min-h-[220px] max-h-[42vh]">
-          <div className="text-xs font-bold text-slate-400">
-            लाइव कॉल अनुवाद / Live Call Captions
+        {/* Center: Large Readable Dual-Language Subtitles */}
+        <section className="flex-1 space-y-3 overflow-y-auto rounded-2xl border border-white/10 bg-slate-950/60 p-3.5 min-h-[260px] backdrop-blur-md">
+          <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-400">
+            <span className="flex items-center gap-2 font-bold">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  call.isMuted
+                    ? 'bg-red-400'
+                    : call.isVoiceActive
+                      ? 'bg-emerald-400 animate-ping'
+                      : 'bg-emerald-500/70'
+                }`}
+              />
+              {call.isMuted
+                ? 'माइक बंद / Mic Muted'
+                : call.isVoiceActive
+                  ? 'सुन रहा हूँ... / Speaking...'
+                  : 'हैंड्स-फ़्री चालू / Hands-Free Ready'}
+            </span>
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-400">
+              <Radio className="h-3 w-3 text-emerald-400" />
+              {call.signalingMode === 'supabase' ? 'Live' : 'Local'}
+            </span>
           </div>
 
-          {call.captions.length === 0 && (
-            <div className="py-10 text-center text-sm text-slate-400">
-              बोलिए या नीचे लिखकर भेजें — सामने वाले को अपनी भाषा में सुनाई देगा।
-              <div className="mt-1 text-xs text-slate-500">
-                Speak normally or type below. Live translations appear here and play as audio.
+          {call.captions.length === 0 && !call.interimTranscript && (
+            <div className="py-12 text-center text-base font-bold text-slate-300">
+              सीधे बोलिए — अपने आप अनुवाद होगा।
+              <div className="mt-1.5 text-xs font-medium text-slate-400">
+                Just speak naturally. Your voice is translated &amp; spoken aloud automatically.
               </div>
             </div>
           )}
@@ -432,16 +426,16 @@ export function CallMode({
             return (
               <div
                 key={c.id}
-                className={`rounded-2xl border p-3.5 ${
+                className={`rounded-2xl border p-4 shadow-md ${
                   isLocal
-                    ? 'border-orange-500/40 bg-orange-950/30'
-                    : 'border-emerald-500/40 bg-emerald-950/35'
+                    ? 'border-orange-500/35 bg-gradient-to-br from-orange-950/45 to-slate-900/70'
+                    : 'border-emerald-500/40 bg-gradient-to-br from-emerald-950/50 to-slate-900/70'
                 }`}
               >
-                <div className="mb-1 flex items-center justify-between text-xs text-slate-300">
+                <div className="mb-1.5 flex items-center justify-between text-xs text-slate-300">
                   <span className="font-bold">
-                    {isLocal ? 'आप / You' : 'कॉलर / Remote'} ({getLanguageConfig(c.sourceLang).flag} →{' '}
-                    {getLanguageConfig(c.targetLang).flag})
+                    {isLocal ? 'आप / You' : 'कॉलर / Peer'} ({getLanguageConfig(c.sourceLang).countryCode} →{' '}
+                    {getLanguageConfig(c.targetLang).countryCode})
                   </span>
                   <button
                     type="button"
@@ -450,106 +444,70 @@ export function CallMode({
                       setAudioUnlocked(true);
                       void speakTranslatedAudio(c.translatedText, c.targetLang, prefs);
                     }}
-                    className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-amber-400/30 bg-slate-900 px-3 py-1 text-xs font-extrabold text-amber-200 hover:bg-slate-800"
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-white/10 bg-slate-900/90 px-2.5 py-1 text-xs font-bold text-amber-300 hover:bg-slate-800"
+                    aria-label="Replay audio"
                   >
-                    <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-                    🔊 Play Audio
+                    <Volume2 className="h-4 w-4" />
                   </button>
                 </div>
-                <p className="text-xl font-extrabold text-white">{c.translatedText}</p>
-                <p className="mt-1 text-xs text-slate-300">{c.originalText}</p>
+                <p className="text-2xl font-extrabold leading-snug text-white">
+                  {c.translatedText}
+                </p>
+                <p className="mt-1.5 border-t border-white/10 pt-1.5 text-sm text-slate-300">
+                  {c.originalText}
+                </p>
               </div>
             );
           })}
+
+          {call.interimTranscript && (
+            <div className="rounded-2xl border border-dashed border-amber-400/50 bg-amber-950/25 p-3 text-base font-semibold text-amber-200">
+              {call.interimTranscript}...
+            </div>
+          )}
         </section>
 
-        {/* Send live translated text in call */}
+        {/* Subtle 1-Line Text Input for Noisy Environments */}
         <form onSubmit={handleCallTextSubmit} className="flex gap-2">
           <input
             type="text"
             value={callTextInput}
             onChange={(e) => setCallTextInput(e.target.value)}
-            placeholder="कॉल में लिखकर बोलें / Type in call..."
-            className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-3 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            placeholder="लिखकर भेजें / Type message..."
+            className="min-h-[44px] flex-1 rounded-xl border border-white/10 bg-slate-950/75 px-3.5 py-2 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
           />
           <button
             type="submit"
             disabled={!callTextInput.trim()}
-            className="flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-40"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-40"
+            aria-label="Send message"
           >
-            <Send className="h-5 w-5" />
+            <Send className="h-4 w-4" />
           </button>
         </form>
 
-        {/* Tap-to-Speak Primary Mic Button (Zero Beep Loop) */}
-        <button
-          type="button"
-          onClick={() => {
-            setAudioUnlocked(true);
-            call.toggleCaptionMic();
-          }}
-          className={`flex min-h-[72px] w-full items-center justify-center gap-3 rounded-[22px] px-4 py-4 text-center text-white shadow-xl transition-all active:scale-[0.98] ${
-            call.isListeningCaptions
-              ? 'border border-amber-300/60 bg-gradient-to-r from-amber-500 via-orange-600 to-red-600 ring-4 ring-amber-400/50 animate-pulse'
-              : `${myCfg.theme.bg} ${myCfg.theme.bgHover}`
-          }`}
-        >
-          {call.isListeningCaptions ? (
-            <MicOff className="h-6 w-6 shrink-0" />
-          ) : (
-            <Mic className="h-6 w-6 shrink-0" />
-          )}
-          <div className="text-left">
-            <div className="text-base font-black leading-tight">
-              {call.isListeningCaptions
-                ? 'Listening... Tap to Send / सुन रहा हूँ'
-                : `${myCfg.countryCode} • बोलें / Tap to Speak (${myCfg.nativeName})`}
-            </div>
-            <div className="text-[11px] font-medium text-white/90">
-              {call.isListeningCaptions
-                ? 'बोलने के बाद रुकें या यहाँ दबाएं'
-                : `Translates to ${peerCfg.nativeName} & speaks on peer phone`}
-            </div>
-          </div>
-        </button>
-
-        {/* Call Controls */}
-        <div className="grid grid-cols-3 gap-2.5 pt-0.5">
-          <button
-            type="button"
-            onClick={call.toggleRemoteAudio}
-            className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 text-xs font-bold ${
-              call.remoteAudioMuted
-                ? 'bg-slate-800 text-slate-300'
-                : 'bg-sky-600 text-white'
-            }`}
-          >
-            {call.remoteAudioMuted ? (
-              <VolumeX className="h-5 w-5 text-slate-400" />
-            ) : (
-              <Volume2 className="h-5 w-5" />
-            )}
-            {call.remoteAudioMuted ? 'Original Muted' : 'Original Voice'}
-          </button>
-
+        {/* Bottom: ONLY Two Simple Buttons — Mute Mic & Red End Call */}
+        <div className="grid grid-cols-2 gap-3 pt-0.5">
           <button
             type="button"
             onClick={call.toggleMute}
-            className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 text-xs font-bold ${
-              call.isMuted ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-200'
+            className={`flex min-h-[64px] items-center justify-center gap-2.5 rounded-[22px] px-4 py-3.5 text-base font-extrabold shadow-lg transition active:scale-[0.98] ${
+              call.isMuted
+                ? 'bg-amber-600 text-white'
+                : 'border border-white/10 bg-slate-800 text-white hover:bg-slate-700'
             }`}
           >
-            {call.isMuted ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
-            {call.isMuted ? 'Unmute Mic' : 'Mute Mic'}
+            {call.isMuted ? <MicOff className="h-6 w-6" /> : <Mic className="h-6 w-6" />}
+            <span>{call.isMuted ? 'Unmute Mic' : 'Mute Mic'}</span>
           </button>
 
           <button
             type="button"
             onClick={call.leaveRoom}
-            className="flex flex-col items-center justify-center gap-1 rounded-2xl bg-red-600 py-3.5 text-xs font-bold text-white hover:bg-red-500"
+            className="flex min-h-[64px] items-center justify-center gap-2.5 rounded-[22px] bg-gradient-to-r from-red-600 to-rose-600 px-4 py-3.5 text-base font-extrabold text-white shadow-lg shadow-red-600/30 transition hover:from-red-500 hover:to-rose-500 active:scale-[0.98]"
           >
-            <PhoneOff className="h-5 w-5" />
-            कॉल काटें / End
+            <PhoneOff className="h-6 w-6" />
+            <span>End Call</span>
           </button>
         </div>
       </div>
