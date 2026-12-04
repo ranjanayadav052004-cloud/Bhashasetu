@@ -18,6 +18,7 @@ import {
   UserPlus,
   Users,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   getLanguageConfig,
@@ -277,7 +278,13 @@ export function CallMode({
 
     return (
       <div className="flex flex-col gap-3">
-        <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+        <audio
+          ref={remoteAudioRef}
+          autoPlay
+          playsInline
+          muted={call.remoteAudioMuted}
+          className="hidden"
+        />
 
         {/* Call Header Card */}
         <section className="rounded-2xl border border-emerald-500/40 bg-gradient-to-br from-slate-900 to-emerald-950/50 p-4 shadow-xl">
@@ -379,6 +386,26 @@ export function CallMode({
           </button>
         )}
 
+        {call.isListeningCaptions && (
+          <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-400/50 bg-amber-950/45 px-3.5 py-2.5 text-sm text-amber-200">
+            <div className="flex items-center gap-2 font-bold">
+              <span className="h-2.5 w-2.5 animate-ping rounded-full bg-amber-400" />
+              <span>
+                {call.interimTranscript
+                  ? `${call.interimTranscript}...`
+                  : `${myCfg.countryCode} Listening... (${myCfg.listeningText})`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={call.toggleCaptionMic}
+              className="rounded-xl bg-slate-950/90 px-3 py-1 text-xs font-bold text-white"
+            >
+              Send
+            </button>
+          </div>
+        )}
+
         {call.errorMsg && (
           <div className="rounded-xl border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
             {call.errorMsg}
@@ -454,8 +481,57 @@ export function CallMode({
           </button>
         </form>
 
+        {/* Tap-to-Speak Primary Mic Button (Zero Beep Loop) */}
+        <button
+          type="button"
+          onClick={() => {
+            setAudioUnlocked(true);
+            call.toggleCaptionMic();
+          }}
+          className={`flex min-h-[72px] w-full items-center justify-center gap-3 rounded-[22px] px-4 py-4 text-center text-white shadow-xl transition-all active:scale-[0.98] ${
+            call.isListeningCaptions
+              ? 'border border-amber-300/60 bg-gradient-to-r from-amber-500 via-orange-600 to-red-600 ring-4 ring-amber-400/50 animate-pulse'
+              : `${myCfg.theme.bg} ${myCfg.theme.bgHover}`
+          }`}
+        >
+          {call.isListeningCaptions ? (
+            <MicOff className="h-6 w-6 shrink-0" />
+          ) : (
+            <Mic className="h-6 w-6 shrink-0" />
+          )}
+          <div className="text-left">
+            <div className="text-base font-black leading-tight">
+              {call.isListeningCaptions
+                ? 'Listening... Tap to Send / सुन रहा हूँ'
+                : `${myCfg.countryCode} • बोलें / Tap to Speak (${myCfg.nativeName})`}
+            </div>
+            <div className="text-[11px] font-medium text-white/90">
+              {call.isListeningCaptions
+                ? 'बोलने के बाद रुकें या यहाँ दबाएं'
+                : `Translates to ${peerCfg.nativeName} & speaks on peer phone`}
+            </div>
+          </div>
+        </button>
+
         {/* Call Controls */}
-        <div className="grid grid-cols-3 gap-2.5 pt-1">
+        <div className="grid grid-cols-3 gap-2.5 pt-0.5">
+          <button
+            type="button"
+            onClick={call.toggleRemoteAudio}
+            className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 text-xs font-bold ${
+              call.remoteAudioMuted
+                ? 'bg-slate-800 text-slate-300'
+                : 'bg-sky-600 text-white'
+            }`}
+          >
+            {call.remoteAudioMuted ? (
+              <VolumeX className="h-5 w-5 text-slate-400" />
+            ) : (
+              <Volume2 className="h-5 w-5" />
+            )}
+            {call.remoteAudioMuted ? 'Original Muted' : 'Original Voice'}
+          </button>
+
           <button
             type="button"
             onClick={call.toggleMute}
@@ -463,21 +539,8 @@ export function CallMode({
               call.isMuted ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-200'
             }`}
           >
-            {call.isMuted ? <MicOff className="h-6 w-6" /> : <Mic className="h-6 w-6" />}
-            {call.isMuted ? 'Unmute' : 'Mute Mic'}
-          </button>
-
-          <button
-            type="button"
-            onClick={call.toggleCaptionMic}
-            className={`flex flex-col items-center justify-center gap-1 rounded-2xl py-3.5 text-xs font-bold ${
-              call.isListeningCaptions
-                ? 'bg-emerald-600 text-white'
-                : 'bg-slate-800 text-slate-200'
-            }`}
-          >
-            <Volume2 className="h-6 w-6" />
-            {call.isListeningCaptions ? 'Captions ON' : 'Captions OFF'}
+            {call.isMuted ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+            {call.isMuted ? 'Unmute Mic' : 'Mute Mic'}
           </button>
 
           <button
@@ -485,7 +548,7 @@ export function CallMode({
             onClick={call.leaveRoom}
             className="flex flex-col items-center justify-center gap-1 rounded-2xl bg-red-600 py-3.5 text-xs font-bold text-white hover:bg-red-500"
           >
-            <PhoneOff className="h-6 w-6" />
+            <PhoneOff className="h-5 w-5" />
             कॉल काटें / End
           </button>
         </div>

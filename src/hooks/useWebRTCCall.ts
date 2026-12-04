@@ -44,7 +44,9 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const [peerLang, setPeerLang] = useState<LanguageCode>('tr-TR');
   const [peerConnected, setPeerConnected] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [remoteAudioMuted, setRemoteAudioMuted] = useState<boolean>(true);
   const [isListeningCaptions, setIsListeningCaptions] = useState<boolean>(false);
+  const [interimTranscript, setInterimTranscript] = useState<string>('');
   const [signalingMode, setSignalingMode] = useState<'supabase' | 'local-broadcast'>('local-broadcast');
   const [captions, setCaptions] = useState<ConversationEntry[]>([]);
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -56,7 +58,8 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const supabaseChannelRef = useRef<RealtimeChannel | null>(null);
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
-  const shouldKeepListeningRef = useRef<boolean>(false);
+  const isPlayingRemoteTtsRef = useRef<boolean>(false);
+  const remoteAudioMutedRef = useRef<boolean>(true);
   const prefsRef = useRef(prefs);
   const myLangRef = useRef(myLang);
   const peerLangRef = useRef(peerLang);
@@ -73,6 +76,14 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     peerLangRef.current = peerLang;
   }, [peerLang]);
 
+  useEffect(() => {
+    remoteAudioMutedRef.current = remoteAudioMuted;
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.muted = remoteAudioMuted;
+      remoteAudioRef.current.volume = remoteAudioMuted ? 0 : 1;
+    }
+  }, [remoteAudioMuted, remoteAudioRef]);
+
   const sendSignal = useCallback((msg: Omit<SignalMessage, 'senderId'>) => {
     const fullMsg: SignalMessage = { ...msg, senderId: myPeerIdRef.current };
     if (supabaseChannelRef.current) {
@@ -86,22 +97,29 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     }
   }, []);
 
-  const stopCaptionRecognition = useCallback(() => {
-    shouldKeepListeningRef.current = false;
+  const stopSpeakingTurn = useCallback((abortWithoutSending = false) => {
     setIsListeningCaptions(false);
+    setInterimTranscript('');
     if (recognitionRef.current) {
       try {
-        recognitionRef.current.onend = null;
-        recognitionRef.current.stop();
+        if (abortWithoutSending) {
+          recognitionRef.current.onresult = null;
+          recognitionRef.current.onend = null;
+          recognitionRef.current.abort();
+        } else {
+          recognitionRef.current.stop();
+        }
       } catch {
-        // Ignore stop error
+        // Ignore stop/abort error
       }
-      recognitionRef.current = null;
+      if (abortWithoutSending) {
+        recognitionRef.current = null;
+      }
     }
   }, []);
 
   const cleanupCallResources = useCallback(() => {
-    stopCaptionRecognition();
+    stopSpeakingTurn(true);
 
     if (pcRef.current) {
       pcRef.current.close();
@@ -123,8 +141,9 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       broadcastChannelRef.current = null;
     }
     remotePeerIdRef.current = null;
+    isPlayingRemoteTtsRef.current = false;
     setPeerConnected(false);
-  }, [stopCaptionRecognition]);
+  }, [stopSpeakingTurn]);
 
   const ensurePeerConnection = useCallback(() => {
     if (pcRef.current) return pcRef.current;
@@ -154,6 +173,9 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     pc.ontrack = (event) => {
       if (remoteAudioRef.current && event.streams[0]) {
         remoteAudioRef.current.srcObject = event.streams[0];
+        // Mute raw pass-through audio by default so only translated TTS is heard
+        remoteAudioRef.current.muted = remoteAudioMutedRef.current;
+        remoteAudioRef.current.volume = remoteAudioMutedRef.current ? 0 : 1;
         void remoteAudioRef.current.play().catch(() => undefined);
       }
     };
@@ -267,7 +289,14 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         setCaptions((prev) => [...prev, entry]);
 
         if (prefsRef.current.autoSpeak) {
-          void speakTranslatedAudio(displayTranslated, finalTarget, prefsRef.current);
+          // Pause local mic capture while remote TTS speaks so mic does not echo speaker audio
+          isPlayingRemoteTtsRef.current = true;
+          stopSpeakingTurn(true);
+          try {
+            await speakTranslatedAudio(displayTranslated, finalTarget, prefsRef.current);
+          } finally {
+            isPlayingRemoteTtsRef.current = false;
+          }
         }
         return;
       }
@@ -277,7 +306,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         setStatus('waiting');
       }
     },
-    [ensurePeerConnection, sendSignal]
+    [ensurePeerConnection, sendSignal, stopSpeakingTurn]
   );
 
   const sendLiveUtterance = useCallback(
@@ -317,53 +346,104 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     [sendSignal]
   );
 
-  const startCaptionRecognition = useCallback(() => {
+  /**
+   * Reliable single-turn Tap-to-Speak recognition (no auto-restart loop),
+   * preventing Android Chrome's repeated 1-second "tun-tun" mic chime.
+   */
+  const startSpeakingTurn = useCallback(() => {
     const SR = getSpeechRecognitionConstructor();
-    if (!SR) return;
+    if (!SR) {
+      setErrorMsg('इस ब्राउज़र में वॉइस इनपुट उपलब्ध नहीं है — नीचे लिखकर भेजें।');
+      return;
+    }
 
-    shouldKeepListeningRef.current = true;
-    setIsListeningCaptions(true);
+    unlockSpeechAudio();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
+    }
+    isPlayingRemoteTtsRef.current = false;
 
-    const launch = () => {
-      if (!shouldKeepListeningRef.current) return;
-      const rec = new SR();
-      rec.lang = getLanguageConfig(myLangRef.current).speechRecognitionLang;
-      rec.continuous = true;
-      rec.interimResults = false;
-      rec.maxAlternatives = 1;
+    stopSpeakingTurn(true);
+    setErrorMsg('');
 
-      rec.onresult = (event) => {
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          const item = event.results[i];
-          if (item.isFinal) {
-            const transcript = item[0]?.transcript?.trim();
-            if (transcript) {
-              void sendLiveUtterance(transcript);
-            }
-          }
-        }
-      };
+    const rec = new SR();
+    rec.lang = getLanguageConfig(myLangRef.current).speechRecognitionLang;
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
 
-      rec.onerror = () => {
-        // Auto-restart handled on end
-      };
+    let finalBuffer = '';
+    let interimBuffer = '';
+    let sentThisTurn = false;
 
-      rec.onend = () => {
-        if (shouldKeepListeningRef.current) {
-          setTimeout(launch, 300);
-        }
-      };
-
-      recognitionRef.current = rec;
-      try {
-        rec.start();
-      } catch {
-        setIsListeningCaptions(false);
+    const flushTurn = () => {
+      if (sentThisTurn) return;
+      const combined = (finalBuffer || interimBuffer).trim();
+      if (combined) {
+        sentThisTurn = true;
+        void sendLiveUtterance(combined);
       }
     };
 
-    launch();
-  }, [sendLiveUtterance]);
+    rec.onstart = () => {
+      setIsListeningCaptions(true);
+    };
+
+    rec.onresult = (event) => {
+      // Echo guard: ignore any frame captured while TTS is playing
+      if (
+        isPlayingRemoteTtsRef.current ||
+        (typeof window !== 'undefined' && window.speechSynthesis?.speaking)
+      ) {
+        return;
+      }
+
+      let latestInterim = '';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const item = event.results[i];
+        const transcript = item[0]?.transcript ?? '';
+        if (item.isFinal) {
+          finalBuffer += `${transcript} `;
+        } else {
+          latestInterim += transcript;
+        }
+      }
+      interimBuffer = latestInterim.trim();
+      setInterimTranscript((finalBuffer + interimBuffer).trim());
+
+      if (finalBuffer.trim() && !sentThisTurn) {
+        flushTurn();
+      }
+    };
+
+    rec.onerror = (ev) => {
+      if (ev.error === 'not-allowed') {
+        setErrorMsg('माइक की अनुमति दें (Allow microphone permission in browser).');
+      } else if (ev.error !== 'no-speech' && ev.error !== 'aborted') {
+        setErrorMsg(`Mic notice: ${ev.error}`);
+      }
+      setIsListeningCaptions(false);
+      setInterimTranscript('');
+    };
+
+    rec.onend = () => {
+      setIsListeningCaptions(false);
+      setInterimTranscript('');
+      recognitionRef.current = null;
+      flushTurn();
+    };
+
+    recognitionRef.current = rec;
+    try {
+      setIsListeningCaptions(true);
+      rec.start();
+    } catch {
+      setIsListeningCaptions(false);
+      recognitionRef.current = null;
+    }
+  }, [sendLiveUtterance, stopSpeakingTurn]);
 
   const joinRoom = useCallback(
     async (targetRoomId: string, selectedLang: LanguageCode, defaultPeerLang: LanguageCode) => {
@@ -379,7 +459,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       myPeerIdRef.current = `peer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       setStatus('connecting');
 
-      // Acquire microphone stream (gracefully continue caption-only if mic denied/unavailable)
+      // Acquire microphone stream for WebRTC (gracefully continue caption-only if mic denied/unavailable)
       if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
@@ -438,10 +518,8 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
           sendSignal({ type: 'peer-hello', lang: selectedLang });
         }, 120);
       }
-
-      startCaptionRecognition();
     },
-    [cleanupCallResources, handleIncomingSignal, sendSignal, startCaptionRecognition]
+    [cleanupCallResources, handleIncomingSignal, sendSignal]
   );
 
   const leaveRoom = useCallback(() => {
@@ -459,28 +537,29 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     setIsMuted((prev) => !prev);
   }, [isMuted]);
 
+  const toggleRemoteAudio = useCallback(() => {
+    setRemoteAudioMuted((prev) => !prev);
+  }, []);
+
   const toggleCaptionMic = useCallback(() => {
     unlockSpeechAudio();
     if (isListeningCaptions) {
-      stopCaptionRecognition();
+      stopSpeakingTurn(false);
     } else {
-      startCaptionRecognition();
+      startSpeakingTurn();
     }
-  }, [isListeningCaptions, startCaptionRecognition, stopCaptionRecognition]);
+  }, [isListeningCaptions, startSpeakingTurn, stopSpeakingTurn]);
 
   const updateMyLang = useCallback(
     (nextLang: LanguageCode) => {
       setMyLang(nextLang);
       myLangRef.current = nextLang;
       sendSignal({ type: 'peer-ack', lang: nextLang });
-      if (shouldKeepListeningRef.current) {
-        stopCaptionRecognition();
-        setTimeout(() => {
-          startCaptionRecognition();
-        }, 150);
+      if (isListeningCaptions) {
+        stopSpeakingTurn(true);
       }
     },
-    [sendSignal, startCaptionRecognition, stopCaptionRecognition]
+    [isListeningCaptions, sendSignal, stopSpeakingTurn]
   );
 
   useEffect(() => {
@@ -498,13 +577,16 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     setPeerLang,
     peerConnected,
     isMuted,
+    remoteAudioMuted,
     isListeningCaptions,
+    interimTranscript,
     signalingMode,
     captions,
     errorMsg,
     joinRoom,
     leaveRoom,
     toggleMute,
+    toggleRemoteAudio,
     toggleCaptionMic,
     sendLiveUtterance,
   };
