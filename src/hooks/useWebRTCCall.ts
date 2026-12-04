@@ -11,12 +11,22 @@ import {
   unlockSpeechAudio,
   type BrowserSpeechRecognition,
 } from '@/lib/speech';
+import { startVadRecorder, type VadController } from '@/lib/vadRecorder';
 import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
 
 export type CallStatus = 'idle' | 'connecting' | 'waiting' | 'connected' | 'ended';
 
 interface SignalMessage {
-  type: 'offer' | 'answer' | 'ice-candidate' | 'peer-hello' | 'peer-ack' | 'utterance' | 'call-end';
+  type:
+    | 'offer'
+    | 'answer'
+    | 'ice-candidate'
+    | 'peer-hello'
+    | 'peer-ack'
+    | 'speaking-start'
+    | 'speaking-stop'
+    | 'utterance'
+    | 'call-end';
   senderId: string;
   targetId?: string;
   lang?: LanguageCode;
@@ -24,10 +34,12 @@ interface SignalMessage {
   candidate?: RTCIceCandidateInit;
   utterance?: {
     id: string;
+    senderId: string;
     originalText: string;
     translatedText: string;
     sourceLang: LanguageCode;
     targetLang: LanguageCode;
+    timestamp: number;
     engine: ConversationEntry['engine'];
   };
 }
@@ -43,10 +55,7 @@ interface UseWebRTCCallOptions {
   remoteAudioRef: React.RefObject<HTMLAudioElement | null>;
 }
 
-const VAD_RMS_THRESHOLD = 0.025;
-const VAD_POLL_MS = 80;
-const VAD_SILENCE_STOP_MS = 1100;
-const VAD_MAX_UTTERANCE_MS = 10000;
+const CALL_TTS_RATE = 1.08;
 
 export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const [status, setStatus] = useState<CallStatus>('idle');
@@ -55,6 +64,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const [peerLang, setPeerLang] = useState<LanguageCode>('tr-TR');
   const [peerConnected, setPeerConnected] = useState<boolean>(false);
   const [peerCount, setPeerCount] = useState<number>(1);
+  const [peerTranslating, setPeerTranslating] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [remoteAudioMuted, setRemoteAudioMuted] = useState<boolean>(true);
   const [isVoiceActive, setIsVoiceActive] = useState<boolean>(false);
@@ -70,15 +80,13 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const supabaseChannelRef = useRef<RealtimeChannel | null>(null);
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
 
-  // Persistent VAD + MediaRecorder + SpeechRecognition fallback refs
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const vadIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const vadControllerRef = useRef<VadController | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const serverSttUnavailableRef = useRef<boolean>(false);
   const fallbackRecCooldownUntilRef = useRef<number>(0);
+  const peerTranslatingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const isPlayingRemoteTtsRef = useRef<boolean>(false);
+  const activeTtsCountRef = useRef<number>(0);
   const isMutedRef = useRef<boolean>(false);
   const remoteAudioMutedRef = useRef<boolean>(true);
   const prefsRef = useRef(prefs);
@@ -108,6 +116,14 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       remoteAudioRef.current.volume = remoteAudioMuted ? 0 : 1;
     }
   }, [remoteAudioMuted, remoteAudioRef]);
+
+  const clearPeerTranslating = useCallback(() => {
+    if (peerTranslatingTimerRef.current) {
+      clearTimeout(peerTranslatingTimerRef.current);
+      peerTranslatingTimerRef.current = null;
+    }
+    setPeerTranslating(false);
+  }, []);
 
   const sendSignal = useCallback((msg: Omit<SignalMessage, 'senderId'>) => {
     const fullMsg: SignalMessage = { ...msg, senderId: myPeerIdRef.current };
@@ -142,31 +158,18 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     }
   }, []);
 
-  const stopVadAndRecorder = useCallback(() => {
-    if (vadIntervalRef.current) {
-      clearInterval(vadIntervalRef.current);
-      vadIntervalRef.current = null;
-    }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        mediaRecorderRef.current.ondataavailable = null;
-        mediaRecorderRef.current.onstop = null;
-        mediaRecorderRef.current.stop();
-      } catch {
-        // Ignore
-      }
-    }
-    mediaRecorderRef.current = null;
-    if (audioCtxRef.current) {
-      void audioCtxRef.current.close().catch(() => undefined);
-      audioCtxRef.current = null;
+  const stopVad = useCallback(() => {
+    if (vadControllerRef.current) {
+      vadControllerRef.current.stop();
+      vadControllerRef.current = null;
     }
     setIsVoiceActive(false);
     stopFallbackSpeechRecognition(true);
   }, [stopFallbackSpeechRecognition]);
 
   const cleanupCallResources = useCallback(() => {
-    stopVadAndRecorder();
+    stopVad();
+    clearPeerTranslating();
 
     if (pcRef.current) {
       pcRef.current.close();
@@ -188,10 +191,10 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       broadcastChannelRef.current = null;
     }
     remotePeerIdRef.current = null;
-    isPlayingRemoteTtsRef.current = false;
+    activeTtsCountRef.current = 0;
     setPeerConnected(false);
     setPeerCount(1);
-  }, [stopVadAndRecorder]);
+  }, [clearPeerTranslating, stopVad]);
 
   const ensurePeerConnection = useCallback(() => {
     if (pcRef.current) return pcRef.current;
@@ -247,9 +250,10 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       engine: ConversationEntry['engine']
     ) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const timestamp = Date.now();
       const entry: ConversationEntry = {
         id,
-        timestamp: Date.now(),
+        timestamp,
         sourceLang,
         targetLang,
         originalText,
@@ -263,10 +267,12 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         type: 'utterance',
         utterance: {
           id,
+          senderId: myPeerIdRef.current,
           originalText,
           translatedText,
           sourceLang,
           targetLang,
+          timestamp,
           engine,
         },
       });
@@ -277,7 +283,10 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
   const sendLiveUtterance = useCallback(
     async (text: string) => {
       const clean = text.trim();
-      if (!clean) return;
+      if (!clean) {
+        sendSignal({ type: 'speaking-stop' });
+        return;
+      }
 
       const src = myLangRef.current;
       const tgt =
@@ -285,7 +294,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       const result = await requestTranslate(clean, src, tgt, prefsRef.current);
       emitTranslatedUtterance(clean, result.translatedText, src, tgt, result.engine);
     },
-    [emitTranslatedUtterance]
+    [emitTranslatedUtterance, sendSignal]
   );
 
   const startSingleFallbackSpeechTurn = useCallback(() => {
@@ -310,12 +319,14 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       if (combined) {
         sentThisTurn = true;
         void sendLiveUtterance(combined);
+      } else {
+        sendSignal({ type: 'speaking-stop' });
       }
     };
 
     rec.onresult = (event) => {
       if (
-        isPlayingRemoteTtsRef.current ||
+        activeTtsCountRef.current > 0 ||
         isMutedRef.current ||
         (typeof window !== 'undefined' && window.speechSynthesis?.speaking)
       ) {
@@ -343,13 +354,14 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     rec.onerror = () => {
       setInterimTranscript('');
       recognitionRef.current = null;
-      fallbackRecCooldownUntilRef.current = Date.now() + 1800;
+      fallbackRecCooldownUntilRef.current = Date.now() + 1400;
+      sendSignal({ type: 'speaking-stop' });
     };
 
     rec.onend = () => {
       setInterimTranscript('');
       recognitionRef.current = null;
-      fallbackRecCooldownUntilRef.current = Date.now() + 1400;
+      fallbackRecCooldownUntilRef.current = Date.now() + 900;
       flush();
     };
 
@@ -359,18 +371,22 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     } catch {
       recognitionRef.current = null;
     }
-  }, [sendLiveUtterance]);
+  }, [sendLiveUtterance, sendSignal]);
 
   const processRecordedVadAudio = useCallback(
     async (blob: Blob) => {
-      if (blob.size < 600 || isPlayingRemoteTtsRef.current || isMutedRef.current) return;
+      if (blob.size < 350 || activeTtsCountRef.current > 0 || isMutedRef.current) {
+        sendSignal({ type: 'speaking-stop' });
+        return;
+      }
 
       const src = myLangRef.current;
       const tgt =
         peerLangRef.current === src ? (src === 'hi-IN' ? 'tr-TR' : 'hi-IN') : peerLangRef.current;
 
       const formData = new FormData();
-      formData.append('audio', blob, 'utterance.webm');
+      const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+      formData.append('audio', blob, `utterance.${ext}`);
       formData.append('sourceLang', src);
       formData.append('targetLang', tgt);
       if (prefsRef.current.apiKeys.geminiApiKey.trim()) {
@@ -385,23 +401,24 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         const data = (await res.json()) as {
           ok?: boolean;
           fallback?: string;
+          originalText?: string;
           transcript?: string;
           translatedText?: string;
           engine?: ConversationEntry['engine'];
         };
 
-        if (data.ok && data.transcript?.trim()) {
-          const cleanTranscript = data.transcript.trim();
+        const rawText = (data.originalText ?? data.transcript ?? '').trim();
+        if (data.ok && rawText) {
           if (data.translatedText?.trim()) {
             emitTranslatedUtterance(
-              cleanTranscript,
+              rawText,
               data.translatedText.trim(),
               src,
               tgt,
               data.engine ?? 'gemini'
             );
           } else {
-            await sendLiveUtterance(cleanTranscript);
+            await sendLiveUtterance(rawText);
           }
           return;
         }
@@ -409,128 +426,54 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         if (data.fallback === 'browser_speech') {
           serverSttUnavailableRef.current = true;
           startSingleFallbackSpeechTurn();
+        } else {
+          sendSignal({ type: 'speaking-stop' });
         }
       } catch {
         serverSttUnavailableRef.current = true;
         startSingleFallbackSpeechTurn();
       }
     },
-    [emitTranslatedUtterance, sendLiveUtterance, startSingleFallbackSpeechTurn]
+    [emitTranslatedUtterance, sendLiveUtterance, sendSignal, startSingleFallbackSpeechTurn]
   );
 
-  /**
-   * Opens Web Audio AnalyserNode VAD on the single persistent MediaStream so
-   * the mic stays open silently without Android Chrome's repeated start/stop chime.
-   */
   const startPersistentVad = useCallback(
     (stream: MediaStream) => {
-      stopVadAndRecorder();
+      stopVad();
 
-      const WinAudio = window as unknown as {
-        AudioContext?: typeof AudioContext;
-        webkitAudioContext?: typeof AudioContext;
-      };
-      const AudioCtx = WinAudio.AudioContext ?? WinAudio.webkitAudioContext;
-      if (!AudioCtx) return;
-
-      const audioCtx = new AudioCtx();
-      audioCtxRef.current = audioCtx;
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 1024;
-      source.connect(analyser);
-
-      const timeData = new Float32Array(analyser.fftSize);
-      let consecutiveVoiceFrames = 0;
-      let speechStartedAt = 0;
-      let lastVoiceAt = 0;
-      let activeChunks: Blob[] = [];
-
-      const stopActiveRecorder = (discard: boolean) => {
-        const rec = mediaRecorderRef.current;
-        if (!rec || rec.state === 'inactive') return;
-        if (discard) {
-          rec.ondataavailable = null;
-          rec.onstop = null;
-        }
-        try {
-          rec.stop();
-        } catch {
-          // Ignore
-        }
-        mediaRecorderRef.current = null;
-        setIsVoiceActive(false);
-      };
-
-      vadIntervalRef.current = setInterval(() => {
-        const ttsSpeaking =
-          isPlayingRemoteTtsRef.current ||
-          (typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking));
-
-        // Echo guard: pause VAD while muted or while remote TTS speaks
-        if (isMutedRef.current || ttsSpeaking) {
-          consecutiveVoiceFrames = 0;
-          stopActiveRecorder(true);
+      vadControllerRef.current = startVadRecorder({
+        stream,
+        silenceStopMs: 450,
+        maxUtteranceMs: 3500,
+        shouldPause: () =>
+          isMutedRef.current ||
+          activeTtsCountRef.current > 0 ||
+          (typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking)),
+        isServerSttUnavailable: () => serverSttUnavailableRef.current,
+        onVoiceActivity: (active) => {
+          setIsVoiceActive(active);
+          if (active) {
+            sendSignal({ type: 'speaking-start' });
+          }
+        },
+        onUtteranceRecorded: (blob) => {
+          void processRecordedVadAudio(blob);
+        },
+        onFallbackSpeechStart: () => {
+          startSingleFallbackSpeechTurn();
+        },
+        onFallbackSpeechPause: () => {
           stopFallbackSpeechRecognition(true);
-          return;
-        }
-
-        analyser.getFloatTimeDomainData(timeData);
-        let sumSq = 0;
-        for (let i = 0; i < timeData.length; i += 1) {
-          const sample = timeData[i];
-          sumSq += sample * sample;
-        }
-        const rms = Math.sqrt(sumSq / timeData.length);
-        const now = Date.now();
-
-        if (rms >= VAD_RMS_THRESHOLD) {
-          consecutiveVoiceFrames += 1;
-          lastVoiceAt = now;
-
-          if (consecutiveVoiceFrames >= 2) {
-            setIsVoiceActive(true);
-
-            if (serverSttUnavailableRef.current) {
-              startSingleFallbackSpeechTurn();
-            } else if (!mediaRecorderRef.current && typeof MediaRecorder !== 'undefined') {
-              activeChunks = [];
-              speechStartedAt = now;
-              try {
-                const recorder = new MediaRecorder(stream);
-                recorder.ondataavailable = (ev) => {
-                  if (ev.data.size > 0) activeChunks.push(ev.data);
-                };
-                recorder.onstop = () => {
-                  const combinedBlob = new Blob(activeChunks, {
-                    type: recorder.mimeType || 'audio/webm',
-                  });
-                  activeChunks = [];
-                  void processRecordedVadAudio(combinedBlob);
-                };
-                mediaRecorderRef.current = recorder;
-                recorder.start(250);
-              } catch {
-                serverSttUnavailableRef.current = true;
-                startSingleFallbackSpeechTurn();
-              }
-            }
-          }
-        } else {
-          consecutiveVoiceFrames = 0;
-          if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-            const silentFor = now - lastVoiceAt;
-            const totalDuration = now - speechStartedAt;
-            if (silentFor >= VAD_SILENCE_STOP_MS || totalDuration >= VAD_MAX_UTTERANCE_MS) {
-              stopActiveRecorder(false);
-            }
-          } else if (now - lastVoiceAt >= VAD_SILENCE_STOP_MS) {
-            setIsVoiceActive(false);
-          }
-        }
-      }, VAD_POLL_MS);
+        },
+      });
     },
-    [processRecordedVadAudio, startSingleFallbackSpeechTurn, stopFallbackSpeechRecognition, stopVadAndRecorder]
+    [
+      processRecordedVadAudio,
+      sendSignal,
+      startSingleFallbackSpeechTurn,
+      stopFallbackSpeechRecognition,
+      stopVad,
+    ]
   );
 
   const handleIncomingSignal = useCallback(
@@ -598,7 +541,24 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         return;
       }
 
+      if (msg.type === 'speaking-start') {
+        setPeerTranslating(true);
+        if (peerTranslatingTimerRef.current) {
+          clearTimeout(peerTranslatingTimerRef.current);
+        }
+        peerTranslatingTimerRef.current = setTimeout(() => {
+          setPeerTranslating(false);
+        }, 6000);
+        return;
+      }
+
+      if (msg.type === 'speaking-stop') {
+        clearPeerTranslating();
+        return;
+      }
+
       if (msg.type === 'utterance' && msg.utterance) {
+        clearPeerTranslating();
         const u = msg.utterance;
         let displayTranslated = u.translatedText;
         let finalTarget = u.targetLang;
@@ -619,7 +579,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
 
         const entry: ConversationEntry = {
           id: u.id,
-          timestamp: Date.now(),
+          timestamp: u.timestamp || Date.now(),
           sourceLang: u.sourceLang,
           targetLang: finalTarget,
           originalText: u.originalText,
@@ -630,24 +590,28 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         setCaptions((prev) => [...prev, entry]);
 
         if (prefsRef.current.autoSpeak) {
-          isPlayingRemoteTtsRef.current = true;
+          activeTtsCountRef.current += 1;
           stopFallbackSpeechRecognition(true);
           try {
-            await speakTranslatedAudio(displayTranslated, finalTarget, prefsRef.current);
+            await speakTranslatedAudio(displayTranslated, finalTarget, prefsRef.current, {
+              interrupt: false,
+              rateOverride: CALL_TTS_RATE,
+            });
           } finally {
-            isPlayingRemoteTtsRef.current = false;
+            activeTtsCountRef.current = Math.max(0, activeTtsCountRef.current - 1);
           }
         }
         return;
       }
 
       if (msg.type === 'call-end') {
+        clearPeerTranslating();
         setPeerConnected(false);
         setPeerCount(1);
         setStatus('waiting');
       }
     },
-    [ensurePeerConnection, sendSignal, stopFallbackSpeechRecognition]
+    [clearPeerTranslating, ensurePeerConnection, sendSignal, stopFallbackSpeechRecognition]
   );
 
   const joinRoom = useCallback(
@@ -666,7 +630,6 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       setStatus('connecting');
       setPeerCount(1);
 
-      // Acquire ONE persistent microphone stream for the entire call (no Android beep loop)
       if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
         try {
           const stream = await navigator.mediaDevices.getUserMedia({
@@ -687,7 +650,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
       const supabase = getSupabaseClient();
       if (supabase && isSupabaseConfigured()) {
         setSignalingMode('supabase');
-        const channel = supabase.channel(`bhashasetu-room-${normalizedRoom}`, {
+        const channel = supabase.channel(`bhashasetu-call-${normalizedRoom}`, {
           config: {
             presence: { key: myPeerIdRef.current },
             broadcast: { self: false },
@@ -739,7 +702,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
         supabaseChannelRef.current = channel;
       } else {
         setSignalingMode('local-broadcast');
-        const bc = new BroadcastChannel(`bhashasetu-room-${normalizedRoom}`);
+        const bc = new BroadcastChannel(`bhashasetu-call-${normalizedRoom}`);
         bc.onmessage = (ev) => {
           void handleIncomingSignal(ev.data as SignalMessage);
         };
@@ -806,6 +769,7 @@ export function useWebRTCCall({ prefs, remoteAudioRef }: UseWebRTCCallOptions) {
     setPeerLang,
     peerConnected,
     peerCount,
+    peerTranslating,
     isMuted,
     remoteAudioMuted,
     isVoiceActive,

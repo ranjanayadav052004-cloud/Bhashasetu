@@ -393,18 +393,22 @@ export function CallMode({
             <span className="flex items-center gap-2 font-bold">
               <span
                 className={`h-2 w-2 rounded-full ${
-                  call.isMuted
-                    ? 'bg-red-400'
-                    : call.isVoiceActive
-                      ? 'bg-emerald-400 animate-ping'
-                      : 'bg-emerald-500/70'
+                  call.peerTranslating
+                    ? 'bg-sky-400 animate-ping'
+                    : call.isMuted
+                      ? 'bg-red-400'
+                      : call.isVoiceActive
+                        ? 'bg-emerald-400 animate-ping'
+                        : 'bg-emerald-500/70'
                 }`}
               />
-              {call.isMuted
-                ? 'माइक बंद / Mic Muted'
-                : call.isVoiceActive
-                  ? 'सुन रहा हूँ... / Speaking...'
-                  : 'हैंड्स-फ़्री चालू / Hands-Free Ready'}
+              {call.peerTranslating
+                ? 'Translating...'
+                : call.isMuted
+                  ? 'माइक बंद / Mic Muted'
+                  : call.isVoiceActive
+                    ? 'सुन रहा हूँ... / Speaking...'
+                    : 'हैंड्स-फ़्री चालू / Hands-Free Ready'}
             </span>
             <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-400">
               <Radio className="h-3 w-3 text-emerald-400" />
@@ -442,7 +446,10 @@ export function CallMode({
                     onClick={() => {
                       unlockSpeechAudio();
                       setAudioUnlocked(true);
-                      void speakTranslatedAudio(c.translatedText, c.targetLang, prefs);
+                      void speakTranslatedAudio(c.translatedText, c.targetLang, prefs, {
+                        interrupt: true,
+                        rateOverride: 1.08,
+                      });
                     }}
                     className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-white/10 bg-slate-900/90 px-2.5 py-1 text-xs font-bold text-amber-300 hover:bg-slate-800"
                     aria-label="Replay audio"

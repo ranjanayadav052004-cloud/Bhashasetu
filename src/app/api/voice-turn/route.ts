@@ -43,80 +43,95 @@ async function transcribeAndTranslateWithGemini(
       ].join('\n')
     : [
         `Listen to this short spoken audio in ${metaA.nameEnglish} (${metaA.id}).`,
-        `1. Transcribe the exact spoken words in ${metaA.nameEnglish}. If the audio is silent or background noise only, set transcript to "".`,
+        `1. Transcribe the exact spoken words in ${metaA.nameEnglish}. If silent or noise only, set transcript to "".`,
         `2. Translate it naturally into ${metaB.nameEnglish} (${metaB.id}).`,
         `Respond ONLY with valid JSON: {"detectedLang":"${metaA.id}","transcript":"...","translatedText":"..."}`,
       ].join('\n');
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3000);
+  let lastError = '';
+  for (const model of ['gemini-2.5-flash', 'gemini-3.5-flash-lite']) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2200);
 
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: prompt },
-                {
-                  inlineData: {
-                    mimeType: mimeType || 'audio/webm',
-                    data: audioBase64,
+    try {
+      const generationConfig: Record<string, unknown> = {
+        temperature: 0.1,
+        maxOutputTokens: 220,
+        responseMimeType: 'application/json',
+      };
+      if (model === 'gemini-2.5-flash') {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  { text: prompt },
+                  {
+                    inlineData: {
+                      mimeType: mimeType || 'audio/webm',
+                      data: audioBase64,
+                    },
                   },
-                },
-              ],
-            },
-          ],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 256,
-            responseMimeType: 'application/json',
-          },
-        }),
-      }
-    );
+                ],
+              },
+            ],
+            generationConfig,
+          }),
+        }
+      );
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (res.status === 400 && errText.includes('location is not supported')) {
-        geminiVoiceRegionBlocked = true;
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        lastError = `${model}:HTTP_${res.status}`;
+        if (res.status === 400 && errText.includes('location is not supported')) {
+          geminiVoiceRegionBlocked = true;
+          return { error: 'region_blocked' };
+        }
+        if (res.status === 404) continue;
+        return { error: lastError };
       }
-      return { error: `HTTP_${res.status}` };
+
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!rawText) {
+        lastError = `${model}:empty_response`;
+        continue;
+      }
+
+      const cleanedJson = rawText.replace(/^```json\s*|\s*```$/g, '').trim();
+      const parsed = JSON.parse(cleanedJson) as {
+        detectedLang?: string;
+        transcript?: string;
+        translatedText?: string;
+      };
+
+      const resolvedLang: LanguageCode =
+        parsed.detectedLang && isSupportedLanguage(parsed.detectedLang)
+          ? parsed.detectedLang
+          : langA;
+
+      return {
+        detectedLang: resolvedLang,
+        transcript: parsed.transcript?.trim() ?? '',
+        translatedText: parsed.translatedText?.trim() ?? '',
+      };
+    } catch (err) {
+      lastError = `${model}:${err instanceof Error ? err.message : 'audio_error'}`;
+    } finally {
+      clearTimeout(timeout);
     }
-
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    if (!rawText) return { error: 'empty_response' };
-
-    const cleanedJson = rawText.replace(/^```json\s*|\s*```$/g, '').trim();
-    const parsed = JSON.parse(cleanedJson) as {
-      detectedLang?: string;
-      transcript?: string;
-      translatedText?: string;
-    };
-
-    const resolvedLang: LanguageCode =
-      parsed.detectedLang && isSupportedLanguage(parsed.detectedLang)
-        ? parsed.detectedLang
-        : langA;
-
-    return {
-      detectedLang: resolvedLang,
-      transcript: parsed.transcript?.trim() ?? '',
-      translatedText: parsed.translatedText?.trim() ?? '',
-    };
-  } catch (err) {
-    return { error: err instanceof Error ? err.message : 'gemini_audio_error' };
-  } finally {
-    clearTimeout(timeout);
   }
+  return { error: lastError || 'gemini_unavailable' };
 }
 
 export async function POST(request: Request) {
@@ -134,8 +149,14 @@ export async function POST(request: Request) {
       const sourceLang: LanguageCode = isSupportedLanguage(rawSource) ? rawSource : 'hi-IN';
       const targetLang: LanguageCode = isSupportedLanguage(rawTarget) ? rawTarget : 'tr-TR';
 
-      if (!(audioFile instanceof Blob) || audioFile.size < 400) {
-        return NextResponse.json({ ok: true, transcript: '', translatedText: '', empty: true });
+      if (!(audioFile instanceof Blob) || audioFile.size < 350) {
+        return NextResponse.json({
+          ok: true,
+          originalText: '',
+          transcript: '',
+          translatedText: '',
+          empty: true,
+        });
       }
 
       const geminiKey = clientGeminiKey || process.env.GEMINI_API_KEY?.trim();
@@ -171,26 +192,34 @@ export async function POST(request: Request) {
       const detected = result.detectedLang ?? sourceLang;
       const computedTarget =
         autoDetectPair && detected === targetLang ? sourceLang : targetLang;
+      const textOut = result.transcript ?? '';
 
       return NextResponse.json({
         ok: true,
         detectedLang: detected,
         targetLang: computedTarget,
-        transcript: result.transcript ?? '',
+        originalText: textOut,
+        transcript: textOut,
         translatedText: result.translatedText ?? '',
         engine: 'gemini',
       });
     }
 
-    // JSON fallback: invoke /api/translate directly in-process (no loopback fetch)
+    // JSON fast-path: invoke /api/translate directly in-process
     const body = (await request.json()) as {
       transcript?: string;
+      text?: string;
       sourceLang?: string;
       targetLang?: string;
     };
-    const transcript = body.transcript?.trim() ?? '';
+    const transcript = (body.transcript ?? body.text ?? '').trim();
     if (!transcript) {
-      return NextResponse.json({ ok: true, transcript: '', translatedText: '' });
+      return NextResponse.json({
+        ok: true,
+        originalText: '',
+        transcript: '',
+        translatedText: '',
+      });
     }
 
     const internalReq = new Request('http://internal/api/translate', {
@@ -210,6 +239,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       ok: true,
+      originalText: transcript,
       transcript,
       translatedText: translated.translatedText ?? transcript,
       engine: translated.engine ?? 'offline-fallback',

@@ -139,6 +139,9 @@ let activeAudioElement: HTMLAudioElement | null = null;
 // Keep a strong reference so mobile Chrome doesn't GC active utterances mid-speech
 let activeUtteranceRef: SpeechSynthesisUtterance | null = null;
 let audioUnlocked = false;
+let persistentAudioCtx: AudioContext | null = null;
+// Sequential playback queue so rolling phrases play cleanly without dropping or overlapping
+let ttsPlaybackChain: Promise<void> = Promise.resolve();
 
 /**
  * Must be called synchronously inside a user tap/click handler on Android Chrome & iOS Safari
@@ -166,14 +169,13 @@ export function unlockSpeechAudio(): boolean {
       webkitAudioContext?: typeof AudioContext;
     };
     const AudioCtx = WinWithAudio.AudioContext ?? WinWithAudio.webkitAudioContext;
-    if (AudioCtx && !audioUnlocked) {
-      const ctx = new AudioCtx();
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => undefined);
+    if (AudioCtx) {
+      if (!persistentAudioCtx || persistentAudioCtx.state === 'closed') {
+        persistentAudioCtx = new AudioCtx();
       }
-      setTimeout(() => {
-        void ctx.close().catch(() => undefined);
-      }, 200);
+      if (persistentAudioCtx.state === 'suspended') {
+        void persistentAudioCtx.resume().catch(() => undefined);
+      }
     }
     audioUnlocked = true;
     return true;
@@ -199,7 +201,7 @@ function loadVoicesWithWait(synth: SpeechSynthesis): Promise<SpeechSynthesisVoic
       resolve(synth.getVoices());
     };
     synth.addEventListener?.('voiceschanged', finish);
-    setTimeout(finish, 300);
+    setTimeout(finish, 250);
   });
 }
 
@@ -228,7 +230,8 @@ function pickBestBrowserVoice(
 export async function speakWithBrowserTts(
   text: string,
   lang: LanguageCode,
-  speechRate = 0.95
+  speechRate = 1.08,
+  interrupt = false
 ): Promise<void> {
   if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) {
     return;
@@ -246,13 +249,12 @@ export async function speakWithBrowserTts(
       resolve();
     };
 
-    // On mobile Safari/Chrome, cancel() followed immediately by speak() can drop the utterance.
-    if (activeUtteranceRef) {
-      activeUtteranceRef.onend = null;
-      activeUtteranceRef.onerror = null;
-      activeUtteranceRef = null;
-    }
-    if (synth.speaking || synth.pending) {
+    if (interrupt && (synth.speaking || synth.pending)) {
+      if (activeUtteranceRef) {
+        activeUtteranceRef.onend = null;
+        activeUtteranceRef.onerror = null;
+        activeUtteranceRef = null;
+      }
       synth.cancel();
     }
 
@@ -260,7 +262,7 @@ export async function speakWithBrowserTts(
       const cfg = getLanguageConfig(lang);
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = cfg.ttsLang;
-      utterance.rate = Math.min(1.35, Math.max(0.7, speechRate));
+      utterance.rate = Math.min(1.35, Math.max(0.75, speechRate));
       utterance.pitch = 1;
       utterance.volume = 1;
 
@@ -282,70 +284,94 @@ export async function speakWithBrowserTts(
       }
 
       // Safety fallback in case mobile browser fails to fire onend
-      setTimeout(done, 14000);
+      setTimeout(done, 12000);
     };
 
-    setTimeout(startSpeak, 50);
+    setTimeout(startSpeak, interrupt ? 45 : 15);
   });
 }
 
-export async function speakTranslatedAudio(
+export function speakTranslatedAudio(
   text: string,
   lang: LanguageCode,
-  prefs: UserPreferences
+  prefs: UserPreferences,
+  options?: { interrupt?: boolean; rateOverride?: number }
 ): Promise<'neural' | 'browser'> {
-  if (typeof window === 'undefined' || !text.trim()) return 'browser';
-
-  if (activeAudioElement) {
-    activeAudioElement.pause();
-    activeAudioElement = null;
+  if (typeof window === 'undefined' || !text.trim()) {
+    return Promise.resolve('browser');
   }
 
-  const hasNeuralKey = Boolean(
-    prefs.apiKeys.elevenlabsApiKey.trim() || prefs.apiKeys.openaiApiKey.trim()
-  );
+  const interrupt = options?.interrupt ?? false;
+  const effectiveRate = options?.rateOverride ?? prefs.speechRate;
 
-  // Only call /api/tts for neural audio if user has neural TTS configured; otherwise skip network round-trip for instant mobile TTS
-  if (hasNeuralKey) {
-    try {
-      const res = await fetch('/api/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          lang,
-          clientKeys: {
-            elevenlabsApiKey: prefs.apiKeys.elevenlabsApiKey,
-            openaiApiKey: prefs.apiKeys.openaiApiKey,
-          },
-        }),
-      });
-
-      const contentType = res.headers.get('content-type') ?? '';
-      if (res.ok && contentType.includes('audio/')) {
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const audio = new Audio(url);
-        audio.playbackRate = Math.min(1.25, Math.max(0.8, prefs.speechRate));
-        activeAudioElement = audio;
-        await new Promise<void>((resolve) => {
-          audio.onended = () => {
-            URL.revokeObjectURL(url);
-            resolve();
-          };
-          audio.onerror = () => {
-            URL.revokeObjectURL(url);
-            resolve();
-          };
-          audio.play().catch(() => resolve());
-        });
-        return 'neural';
-      }
-    } catch {
-      // Fall back silently to browser TTS
+  const runPlayback = async (): Promise<'neural' | 'browser'> => {
+    if (interrupt && activeAudioElement) {
+      activeAudioElement.pause();
+      activeAudioElement = null;
     }
+
+    const hasNeuralKey = Boolean(
+      prefs.apiKeys.elevenlabsApiKey.trim() || prefs.apiKeys.openaiApiKey.trim()
+    );
+
+    if (hasNeuralKey) {
+      try {
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            lang,
+            clientKeys: {
+              elevenlabsApiKey: prefs.apiKeys.elevenlabsApiKey,
+              openaiApiKey: prefs.apiKeys.openaiApiKey,
+            },
+          }),
+        });
+
+        const contentType = res.headers.get('content-type') ?? '';
+        if (res.ok && contentType.includes('audio/')) {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const audio = new Audio(url);
+          audio.playbackRate = Math.min(1.25, Math.max(0.85, effectiveRate));
+          activeAudioElement = audio;
+          await new Promise<void>((resolve) => {
+            audio.onended = () => {
+              URL.revokeObjectURL(url);
+              resolve();
+            };
+            audio.onerror = () => {
+              URL.revokeObjectURL(url);
+              resolve();
+            };
+            audio.play().catch(() => resolve());
+          });
+          return 'neural';
+        }
+      } catch {
+        // Fall back silently to browser TTS
+      }
+    }
+
+    await speakWithBrowserTts(text, lang, effectiveRate, interrupt);
+    return 'browser';
+  };
+
+  if (interrupt) {
+    const p = runPlayback();
+    ttsPlaybackChain = p.then(
+      () => undefined,
+      () => undefined
+    );
+    return p;
   }
 
-  await speakWithBrowserTts(text, lang, prefs.speechRate);
-  return 'browser';
+  // Enqueue sequentially so back-to-back rolling turns never overlap or drop
+  const queued = ttsPlaybackChain.then(runPlayback);
+  ttsPlaybackChain = queued.then(
+    () => undefined,
+    () => undefined
+  );
+  return queued;
 }
