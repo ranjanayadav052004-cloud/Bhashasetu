@@ -1,5 +1,6 @@
 import dns from 'node:dns';
 import { NextResponse } from 'next/server';
+import { POST as translatePost } from '@/app/api/translate/route';
 import { getLanguageConfig, isSupportedLanguage, type LanguageCode } from '@/config/languages';
 
 try {
@@ -10,26 +11,42 @@ try {
 
 let geminiVoiceRegionBlocked = false;
 
+interface GeminiVoiceResult {
+  detectedLang?: LanguageCode;
+  transcript?: string;
+  translatedText?: string;
+  error?: string;
+}
+
 async function transcribeAndTranslateWithGemini(
   audioBase64: string,
   mimeType: string,
-  sourceLang: LanguageCode,
-  targetLang: LanguageCode,
+  langA: LanguageCode,
+  langB: LanguageCode,
+  autoDetectPair: boolean,
   apiKey: string
-): Promise<{ transcript?: string; translatedText?: string; error?: string }> {
+): Promise<GeminiVoiceResult> {
   if (geminiVoiceRegionBlocked) {
     return { error: 'region_blocked' };
   }
 
-  const source = getLanguageConfig(sourceLang);
-  const target = getLanguageConfig(targetLang);
+  const metaA = getLanguageConfig(langA);
+  const metaB = getLanguageConfig(langB);
 
-  const prompt = [
-    `Listen to this short spoken audio in ${source.nameEnglish} (${source.id}).`,
-    `1. Transcribe the exact spoken words in ${source.nameEnglish}. If the audio is silent or background noise only, set transcript to "".`,
-    `2. Translate it naturally into ${target.nameEnglish} (${target.id}).`,
-    `Respond ONLY with valid JSON: {"transcript":"...","translatedText":"..."}`,
-  ].join('\n');
+  const prompt = autoDetectPair
+    ? [
+        `Listen to this short spoken audio. The speaker is using either ${metaA.nameEnglish} (${metaA.id}) OR ${metaB.nameEnglish} (${metaB.id}).`,
+        `1. Identify which language was spoken ("${metaA.id}" or "${metaB.id}").`,
+        `2. Transcribe the exact spoken words in that language. If silent or noise only, set transcript to "".`,
+        `3. Translate naturally into the OTHER language (${metaB.id} if ${metaA.id} was spoken, or ${metaA.id} if ${metaB.id} was spoken).`,
+        `Respond ONLY with valid JSON: {"detectedLang":"${metaA.id}","transcript":"...","translatedText":"..."}`,
+      ].join('\n')
+    : [
+        `Listen to this short spoken audio in ${metaA.nameEnglish} (${metaA.id}).`,
+        `1. Transcribe the exact spoken words in ${metaA.nameEnglish}. If the audio is silent or background noise only, set transcript to "".`,
+        `2. Translate it naturally into ${metaB.nameEnglish} (${metaB.id}).`,
+        `Respond ONLY with valid JSON: {"detectedLang":"${metaA.id}","transcript":"...","translatedText":"..."}`,
+      ].join('\n');
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3000);
@@ -80,10 +97,18 @@ async function transcribeAndTranslateWithGemini(
 
     const cleanedJson = rawText.replace(/^```json\s*|\s*```$/g, '').trim();
     const parsed = JSON.parse(cleanedJson) as {
+      detectedLang?: string;
       transcript?: string;
       translatedText?: string;
     };
+
+    const resolvedLang: LanguageCode =
+      parsed.detectedLang && isSupportedLanguage(parsed.detectedLang)
+        ? parsed.detectedLang
+        : langA;
+
     return {
+      detectedLang: resolvedLang,
       transcript: parsed.transcript?.trim() ?? '',
       translatedText: parsed.translatedText?.trim() ?? '',
     };
@@ -103,6 +128,7 @@ export async function POST(request: Request) {
       const audioFile = formData.get('audio');
       const rawSource = String(formData.get('sourceLang') ?? 'hi-IN');
       const rawTarget = String(formData.get('targetLang') ?? 'tr-TR');
+      const autoDetectPair = String(formData.get('autoDetectPair') ?? 'false') === 'true';
       const clientGeminiKey = String(formData.get('geminiApiKey') ?? '').trim();
 
       const sourceLang: LanguageCode = isSupportedLanguage(rawSource) ? rawSource : 'hi-IN';
@@ -130,6 +156,7 @@ export async function POST(request: Request) {
         mimeType,
         sourceLang,
         targetLang,
+        autoDetectPair,
         geminiKey
       );
 
@@ -141,15 +168,21 @@ export async function POST(request: Request) {
         });
       }
 
+      const detected = result.detectedLang ?? sourceLang;
+      const computedTarget =
+        autoDetectPair && detected === targetLang ? sourceLang : targetLang;
+
       return NextResponse.json({
         ok: true,
+        detectedLang: detected,
+        targetLang: computedTarget,
         transcript: result.transcript ?? '',
         translatedText: result.translatedText ?? '',
         engine: 'gemini',
       });
     }
 
-    // JSON fallback: translate an already-transcribed string via /api/translate
+    // JSON fallback: invoke /api/translate directly in-process (no loopback fetch)
     const body = (await request.json()) as {
       transcript?: string;
       sourceLang?: string;
@@ -160,8 +193,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true, transcript: '', translatedText: '' });
     }
 
-    const origin = new URL(request.url).origin;
-    const translateRes = await fetch(`${origin}/api/translate`, {
+    const internalReq = new Request('http://internal/api/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -170,6 +202,7 @@ export async function POST(request: Request) {
         targetLang: body.targetLang,
       }),
     });
+    const translateRes = await translatePost(internalReq);
     const translated = (await translateRes.json()) as {
       translatedText?: string;
       engine?: string;
