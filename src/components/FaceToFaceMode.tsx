@@ -16,11 +16,16 @@ import {
   SUPPORTED_LANGUAGES,
   type LanguageCode,
 } from '@/config/languages';
-import { transcribeAndTranslateAudioInBrowser } from '@/lib/geminiClient';
+import { captureSingleSpeechFallback } from '@/lib/browserSpeechFallback';
+import {
+  resolveGeminiApiKey,
+  transcribeAndTranslateAudioInBrowser,
+} from '@/lib/geminiClient';
 import {
   requestTranslate,
   speakTranslatedAudio,
   unlockSpeechAudio,
+  warmBrowserVoices,
 } from '@/lib/speech';
 import { startVadRecorder, type VadController } from '@/lib/vadRecorder';
 import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
@@ -57,11 +62,17 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
   const isSpeakingTtsRef = useRef<boolean>(false);
   const isConversationActiveRef = useRef<boolean>(false);
   const activeTtsCountRef = useRef<number>(0);
+  const fallbackRunningRef = useRef<boolean>(false);
   const autoTurnLangRef = useRef<LanguageCode>('hi-IN');
   const listBottomRef = useRef<HTMLDivElement | null>(null);
   const prefsRef = useRef(prefs);
   const langARef = useRef(langA);
   const langBRef = useRef(langB);
+
+  useEffect(() => {
+    warmBrowserVoices();
+    void resolveGeminiApiKey(prefs);
+  }, [prefs]);
 
   useEffect(() => {
     prefsRef.current = prefs;
@@ -128,7 +139,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
         try {
           await speakTranslatedAudio(translatedText, targetLang, prefsRef.current, {
             interrupt: false,
-            rateOverride: Math.max(1.02, prefsRef.current.speechRate),
+            rateOverride: Math.max(1.04, prefsRef.current.speechRate),
           });
         } finally {
           activeTtsCountRef.current = Math.max(0, activeTtsCountRef.current - 1);
@@ -171,7 +182,8 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       if (
         !isConversationActiveRef.current ||
         blob.size < 350 ||
-        isSpeakingTtsRef.current
+        isSpeakingTtsRef.current ||
+        fallbackRunningRef.current
       ) {
         return;
       }
@@ -179,25 +191,12 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       const a = langARef.current;
       const b = langBRef.current;
 
-      const formData = new FormData();
-      const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
-      formData.append('audio', blob, `turn.${ext}`);
-      formData.append('sourceLang', a);
-      formData.append('targetLang', b);
-      formData.append('autoDetectPair', 'true');
-      if (prefsRef.current.apiKeys.geminiApiKey.trim()) {
-        formData.append('geminiApiKey', prefsRef.current.apiKeys.geminiApiKey.trim());
-      }
-
       setIsVoiceActive(false);
       setIsTranslating(true);
       setStatusMessage('');
 
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
-
       try {
-        // 1. Try direct browser-to-Gemini multimodal call first (bypasses Render server geo-block)
+        // Direct browser-to-Gemini multimodal call (bypasses Render's geo-restricted server IP)
         const directRes = await transcribeAndTranslateAudioInBrowser({
           blob,
           sourceLang: a,
@@ -220,6 +219,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
                   autoTurnLangRef.current
                 );
           const target = detected === a ? b : a;
+
           if (directRes.translatedText) {
             await appendAndSpeakTranslation(
               directRes.originalText,
@@ -234,69 +234,28 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
           return;
         }
 
-        // 2. Fallback to /api/voice-turn
-        const res = await fetch('/api/voice-turn', {
-          method: 'POST',
-          body: formData,
-          signal: controller.signal,
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          empty?: boolean;
-          fallback?: string;
-          reason?: string;
-          detectedLang?: LanguageCode;
-          targetLang?: LanguageCode;
-          originalText?: string;
-          transcript?: string;
-          translatedText?: string;
-          engine?: ConversationEntry['engine'];
-        };
-
-        if (data.empty) {
-          return;
-        }
-
-        const rawTranscript = (data.originalText ?? data.transcript ?? '').trim();
-        if (data.ok && rawTranscript) {
-          const detected =
-            data.detectedLang === a || data.detectedLang === b
-              ? data.detectedLang
-              : detectSpokenLanguageBetweenPair(
-                  rawTranscript,
-                  a,
-                  b,
-                  autoTurnLangRef.current
-                );
-          const target = detected === a ? b : a;
-
-          if (data.translatedText?.trim()) {
-            await appendAndSpeakTranslation(
-              rawTranscript,
-              data.translatedText.trim(),
-              detected,
-              target,
-              data.engine ?? 'gemini'
-            );
-          } else {
-            await handleTranslateAndSpeak(rawTranscript, detected);
-          }
-          return;
-        }
-
-        if (!data.ok) {
-          setStatusMessage(
-            data.reason === 'region_blocked'
-              ? 'वॉइस सर्वर इस क्षेत्र में उपलब्ध नहीं — नीचे Quick Text में लिखकर तुरंत अनुवाद करें। (Server Voice AI geo-restricted — use Quick Text below)'
-              : 'आवाज़ साफ़ नहीं मिली या सर्वर व्यस्त है — दोबारा बोलें या नीचे लिखें। (Could not transcribe — try again or type below)'
+        // Clean single-turn SpeechRecognition + client-side Google Translate fallback if direct Gemini fails
+        fallbackRunningRef.current = true;
+        try {
+          const fallbackTurn = await captureSingleSpeechFallback(
+            a,
+            b,
+            autoTurnLangRef.current
           );
+          if (fallbackTurn?.transcript) {
+            await handleTranslateAndSpeak(
+              fallbackTurn.transcript,
+              fallbackTurn.detectedLang
+            );
+          } else if (directRes.error) {
+            setStatusMessage(`आवाज़ साफ़ नहीं मिली — फिर से बोलें (${directRes.error})`);
+          }
+        } finally {
+          fallbackRunningRef.current = false;
         }
       } catch {
-        setStatusMessage(
-          'नेटवर्क धीमा है — कृपया नीचे Quick Text में लिखकर अनुवाद करें। (Timeout — use Quick Text below)'
-        );
+        setStatusMessage('आवाज़ सुनने में दिक्कत हुई — कृपया दोबारा बोलें।');
       } finally {
-        clearTimeout(timeout);
         setIsTranslating(false);
       }
     },
@@ -312,10 +271,11 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
     }
 
     setStatusMessage('');
+    void resolveGeminiApiKey(prefsRef.current);
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setStatusMessage(
-        'इस ब्राउज़र में माइक स्ट्रीम उपलब्ध नहीं है — नीचे Quick Text से अनुवाद करें।'
+        'इस ब्राउज़र में माइक उपलब्ध नहीं है — नीचे Quick Text से अनुवाद करें।'
       );
       return;
     }
@@ -335,7 +295,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       autoTurnLangRef.current = langARef.current;
       setIsConversationActive(true);
 
-      // Single persistent AnalyserNode VAD + MediaRecorder (zero Android SpeechRecognition beeps)
+      // Single persistent AnalyserNode VAD + MediaRecorder (zero Android SpeechRecognition loops)
       vadControllerRef.current = startVadRecorder({
         stream,
         silenceStopMs: 500,
@@ -344,6 +304,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
           !isConversationActiveRef.current ||
           isSpeakingTtsRef.current ||
           activeTtsCountRef.current > 0 ||
+          fallbackRunningRef.current ||
           (typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking)),
         onVoiceActivity: (active) => setIsVoiceActive(active),
         onUtteranceRecorded: (blob) => {
@@ -498,15 +459,15 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
             )}
             <span className="text-xs sm:text-sm leading-snug">
               {isTranslating
-                ? 'Translating... / अनुवाद हो रहा है...'
+                ? 'अनुवाद हो रहा है... / Translating...'
                 : isSpeakingTts
-                  ? 'बोल रहा हूँ... (माइक रुका है) / Speaking reply...'
+                  ? 'बोल रहा हूँ... / Speaking translation...'
                   : statusMessage
                     ? statusMessage
                     : isConversationActive
                       ? isVoiceActive
-                        ? 'सुन रहा हूँ... / Speech detected...'
-                        : `चालू है: ${cfgA.nativeName} ↔ ${cfgB.nativeName} • बोलिए`
+                        ? 'सुन रहा है... / Listening...'
+                        : `सुन रहा है... / Listening... (${cfgA.nativeName} ↔ ${cfgB.nativeName})`
                       : ''}
             </span>
           </div>
@@ -533,7 +494,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
           <div className="flex h-40 flex-col items-center justify-center text-center text-slate-400">
             <Sparkles className="mb-2 h-8 w-8 text-orange-400" />
             <p className="text-base font-bold text-slate-200">
-              नीचे &quot;बातचीत शुरू करें&quot; दबाकर बोलें या लिखें
+              नीचे &quot;बातचीत शुरू करें&quot; दबाकर बोलें
             </p>
             <p className="mt-1 text-xs text-slate-400">
               Auto-detects {cfgA.nativeName} &amp; {cfgB.nativeName}
@@ -565,7 +526,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
                     unlockSpeechAudio();
                     void speakTranslatedAudio(msg.translatedText, msg.targetLang, prefs, {
                       interrupt: true,
-                      rateOverride: Math.max(1.02, prefs.speechRate),
+                      rateOverride: Math.max(1.04, prefs.speechRate),
                     });
                   }}
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-amber-400/30 bg-slate-900/95 px-3 py-1.5 text-xs font-extrabold text-amber-200 shadow-sm transition hover:bg-slate-800 active:scale-95"
@@ -638,7 +599,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
             <div className="text-left">
               <div className="text-lg font-black leading-tight">⏹️ रोकें / Stop</div>
               <div className="text-xs font-semibold text-white/90">
-                ऑटो अनुवाद चालू है • Zero-Beep Hands-Free
+                ऑटो अनुवाद चालू है • Direct AI Conversation
               </div>
             </div>
           </>
