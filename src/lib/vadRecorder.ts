@@ -5,11 +5,11 @@ export interface VadController {
 interface StartVadOptions {
   stream: MediaStream;
   shouldPause: () => boolean;
-  isServerSttUnavailable: () => boolean;
+  isServerSttUnavailable?: () => boolean;
   onVoiceActivity: (active: boolean) => void;
   onUtteranceRecorded: (blob: Blob) => void;
-  onFallbackSpeechStart: () => void;
-  onFallbackSpeechPause: () => void;
+  onFallbackSpeechStart?: () => void;
+  onFallbackSpeechPause?: () => void;
   silenceStopMs?: number;
   maxUtteranceMs?: number;
 }
@@ -42,11 +42,11 @@ export function pickLowBitrateRecorderOptions(): MediaRecorderOptions {
 export function startVadRecorder({
   stream,
   shouldPause,
-  isServerSttUnavailable,
+  isServerSttUnavailable = () => false,
   onVoiceActivity,
   onUtteranceRecorded,
-  onFallbackSpeechStart,
-  onFallbackSpeechPause,
+  onFallbackSpeechStart = () => undefined,
+  onFallbackSpeechPause = () => undefined,
   silenceStopMs = DEFAULT_SILENCE_STOP_MS,
   maxUtteranceMs = DEFAULT_MAX_UTTERANCE_MS,
 }: StartVadOptions): VadController {

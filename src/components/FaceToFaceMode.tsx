@@ -17,11 +17,9 @@ import {
   type LanguageCode,
 } from '@/config/languages';
 import {
-  getSpeechRecognitionConstructor,
   requestTranslate,
   speakTranslatedAudio,
   unlockSpeechAudio,
-  type BrowserSpeechRecognition,
 } from '@/lib/speech';
 import { startVadRecorder, type VadController } from '@/lib/vadRecorder';
 import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
@@ -36,8 +34,6 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
   const [isConversationActive, setIsConversationActive] = useState<boolean>(false);
   const [isVoiceActive, setIsVoiceActive] = useState<boolean>(false);
   const [isSpeakingTts, setIsSpeakingTts] = useState<boolean>(false);
-  const [singleTurnMicLang, setSingleTurnMicLang] = useState<LanguageCode | null>(null);
-  const [interimText, setInterimText] = useState<string>('');
   const [manualInput, setManualInput] = useState<string>('');
   const [manualLang, setManualLang] = useState<LanguageCode>('hi-IN');
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
@@ -55,13 +51,11 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
     },
   ]);
 
-  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const vadControllerRef = useRef<VadController | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
-  const serverSttUnavailableRef = useRef<boolean>(false);
-  const fallbackRecCooldownUntilRef = useRef<number>(0);
   const isSpeakingTtsRef = useRef<boolean>(false);
   const isConversationActiveRef = useRef<boolean>(false);
+  const activeTtsCountRef = useRef<number>(0);
   const autoTurnLangRef = useRef<LanguageCode>('hi-IN');
   const listBottomRef = useRef<HTMLDivElement | null>(null);
   const prefsRef = useRef(prefs);
@@ -80,34 +74,13 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
 
   useEffect(() => {
     listBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, interimText]);
-
-  const stopBrowserRecognition = useCallback((abortImmediately = true) => {
-    setSingleTurnMicLang(null);
-    setInterimText('');
-    if (recognitionRef.current) {
-      try {
-        if (abortImmediately) {
-          recognitionRef.current.onresult = null;
-          recognitionRef.current.onend = null;
-          recognitionRef.current.abort();
-        } else {
-          recognitionRef.current.stop();
-        }
-      } catch {
-        // Ignore stop errors
-      }
-      if (abortImmediately) {
-        recognitionRef.current = null;
-      }
-    }
-  }, []);
+  }, [messages, isTranslating]);
 
   const stopConversation = useCallback(() => {
     isConversationActiveRef.current = false;
     setIsConversationActive(false);
     setIsVoiceActive(false);
-    stopBrowserRecognition(true);
+    setIsTranslating(false);
 
     if (vadControllerRef.current) {
       vadControllerRef.current.stop();
@@ -117,7 +90,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
       micStreamRef.current = null;
     }
-  }, [stopBrowserRecognition]);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -148,145 +121,55 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       autoTurnLangRef.current = targetLang;
 
       if (prefsRef.current.autoSpeak) {
+        activeTtsCountRef.current += 1;
         isSpeakingTtsRef.current = true;
         setIsSpeakingTts(true);
-        stopBrowserRecognition(true);
         try {
-          await speakTranslatedAudio(translatedText, targetLang, prefsRef.current);
+          await speakTranslatedAudio(translatedText, targetLang, prefsRef.current, {
+            interrupt: false,
+            rateOverride: Math.max(1.02, prefsRef.current.speechRate),
+          });
         } finally {
-          isSpeakingTtsRef.current = false;
-          setIsSpeakingTts(false);
+          activeTtsCountRef.current = Math.max(0, activeTtsCountRef.current - 1);
+          if (activeTtsCountRef.current === 0) {
+            isSpeakingTtsRef.current = false;
+            setIsSpeakingTts(false);
+          }
         }
       }
     },
-    [stopBrowserRecognition]
+    []
   );
 
   const handleTranslateAndSpeak = useCallback(
-    async (rawText: string, detectedOrChosenSource: LanguageCode) => {
+    async (rawText: string, sourceLang: LanguageCode) => {
       const clean = rawText.trim();
       if (!clean) return;
 
-      const src = detectedOrChosenSource;
-      const tgt = src === langARef.current ? langBRef.current : langARef.current;
-
-      setIsTranslating(true);
-      const { translatedText, engine } = await requestTranslate(
-        clean,
-        src,
-        tgt,
-        prefsRef.current
-      );
-      setIsTranslating(false);
-
-      await appendAndSpeakTranslation(clean, translatedText, src, tgt, engine);
-    },
-    [appendAndSpeakTranslation]
-  );
-
-  const startSingleBrowserSpeechTurn = useCallback(
-    (listenLang: LanguageCode, autoDetectPair: boolean) => {
-      if (recognitionRef.current) return;
-      if (autoDetectPair && Date.now() < fallbackRecCooldownUntilRef.current) return;
-
-      const SR = getSpeechRecognitionConstructor();
-      if (!SR) {
-        setStatusMessage('इस ब्राउज़र में माइक उपलब्ध नहीं है — नीचे टाइप करके अनुवाद करें।');
-        return;
-      }
+      const tgt = sourceLang === langARef.current ? langBRef.current : langARef.current;
 
       setStatusMessage('');
-      if (!autoDetectPair) {
-        setSingleTurnMicLang(listenLang);
-      }
-
-      const rec = new SR();
-      rec.lang = getLanguageConfig(listenLang).speechRecognitionLang;
-      rec.continuous = false;
-      rec.interimResults = true;
-      rec.maxAlternatives = 1;
-
-      let finalBuffer = '';
-      let interimBuffer = '';
-      let sentThisTurn = false;
-
-      const flush = () => {
-        if (sentThisTurn) return;
-        const combined = (finalBuffer || interimBuffer).trim();
-        if (!combined) return;
-        sentThisTurn = true;
-        const resolvedLang = autoDetectPair
-          ? detectSpokenLanguageBetweenPair(
-              combined,
-              langARef.current,
-              langBRef.current,
-              listenLang
-            )
-          : listenLang;
-        void handleTranslateAndSpeak(combined, resolvedLang);
-      };
-
-      rec.onresult = (event) => {
-        if (
-          isSpeakingTtsRef.current ||
-          (typeof window !== 'undefined' && window.speechSynthesis?.speaking)
-        ) {
-          return;
-        }
-
-        let latestInterim = '';
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          const item = event.results[i];
-          const transcript = item[0]?.transcript ?? '';
-          if (item.isFinal) {
-            finalBuffer += `${transcript} `;
-          } else {
-            latestInterim += transcript;
-          }
-        }
-        interimBuffer = latestInterim.trim();
-        setInterimText((finalBuffer + interimBuffer).trim());
-
-        if (finalBuffer.trim() && !sentThisTurn) {
-          flush();
-        }
-      };
-
-      rec.onerror = (ev) => {
-        if (ev.error === 'not-allowed') {
-          setStatusMessage('माइक की अनुमति दें (Allow microphone permission in browser).');
-          stopConversation();
-        }
-        setSingleTurnMicLang(null);
-        setInterimText('');
-        recognitionRef.current = null;
-        fallbackRecCooldownUntilRef.current = Date.now() + 1400;
-      };
-
-      rec.onend = () => {
-        setSingleTurnMicLang(null);
-        setInterimText('');
-        recognitionRef.current = null;
-        fallbackRecCooldownUntilRef.current = Date.now() + 900;
-        flush();
-      };
-
-      recognitionRef.current = rec;
+      setIsTranslating(true);
       try {
-        rec.start();
-      } catch {
-        setSingleTurnMicLang(null);
-        recognitionRef.current = null;
+        const { translatedText, engine } = await requestTranslate(
+          clean,
+          sourceLang,
+          tgt,
+          prefsRef.current
+        );
+        await appendAndSpeakTranslation(clean, translatedText, sourceLang, tgt, engine);
+      } finally {
+        setIsTranslating(false);
       }
     },
-    [handleTranslateAndSpeak, stopConversation]
+    [appendAndSpeakTranslation]
   );
 
   const processVadBlob = useCallback(
     async (blob: Blob) => {
       if (
         !isConversationActiveRef.current ||
-        blob.size < 600 ||
+        blob.size < 350 ||
         isSpeakingTtsRef.current
       ) {
         return;
@@ -296,7 +179,8 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       const b = langBRef.current;
 
       const formData = new FormData();
-      formData.append('audio', blob, 'turn.webm');
+      const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+      formData.append('audio', blob, `turn.${ext}`);
       formData.append('sourceLang', a);
       formData.append('targetLang', b);
       formData.append('autoDetectPair', 'true');
@@ -304,30 +188,43 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
         formData.append('geminiApiKey', prefsRef.current.apiKeys.geminiApiKey.trim());
       }
 
+      setIsVoiceActive(false);
+      setIsTranslating(true);
+      setStatusMessage('');
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+
       try {
-        setIsTranslating(true);
         const res = await fetch('/api/voice-turn', {
           method: 'POST',
           body: formData,
+          signal: controller.signal,
         });
         const data = (await res.json()) as {
           ok?: boolean;
+          empty?: boolean;
           fallback?: string;
+          reason?: string;
           detectedLang?: LanguageCode;
           targetLang?: LanguageCode;
+          originalText?: string;
           transcript?: string;
           translatedText?: string;
           engine?: ConversationEntry['engine'];
         };
-        setIsTranslating(false);
 
-        if (data.ok && data.transcript?.trim()) {
-          const cleanTranscript = data.transcript.trim();
+        if (data.empty) {
+          return;
+        }
+
+        const rawTranscript = (data.originalText ?? data.transcript ?? '').trim();
+        if (data.ok && rawTranscript) {
           const detected =
             data.detectedLang === a || data.detectedLang === b
               ? data.detectedLang
               : detectSpokenLanguageBetweenPair(
-                  cleanTranscript,
+                  rawTranscript,
                   a,
                   b,
                   autoTurnLangRef.current
@@ -336,29 +233,35 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
 
           if (data.translatedText?.trim()) {
             await appendAndSpeakTranslation(
-              cleanTranscript,
+              rawTranscript,
               data.translatedText.trim(),
               detected,
               target,
               data.engine ?? 'gemini'
             );
           } else {
-            await handleTranslateAndSpeak(cleanTranscript, detected);
+            await handleTranslateAndSpeak(rawTranscript, detected);
           }
           return;
         }
 
-        if (data.fallback === 'browser_speech') {
-          serverSttUnavailableRef.current = true;
-          startSingleBrowserSpeechTurn(autoTurnLangRef.current, true);
+        if (!data.ok) {
+          setStatusMessage(
+            data.reason === 'region_blocked'
+              ? 'वॉइस सर्वर इस क्षेत्र में उपलब्ध नहीं — नीचे Quick Text में लिखकर तुरंत अनुवाद करें। (Server Voice AI geo-restricted — use Quick Text below)'
+              : 'आवाज़ साफ़ नहीं मिली या सर्वर व्यस्त है — दोबारा बोलें या नीचे लिखें। (Could not transcribe — try again or type below)'
+          );
         }
       } catch {
+        setStatusMessage(
+          'नेटवर्क धीमा है — कृपया नीचे Quick Text में लिखकर अनुवाद करें। (Timeout — use Quick Text below)'
+        );
+      } finally {
+        clearTimeout(timeout);
         setIsTranslating(false);
-        serverSttUnavailableRef.current = true;
-        startSingleBrowserSpeechTurn(autoTurnLangRef.current, true);
       }
     },
-    [appendAndSpeakTranslation, handleTranslateAndSpeak, startSingleBrowserSpeechTurn]
+    [appendAndSpeakTranslation, handleTranslateAndSpeak]
   );
 
   const toggleAutoConversation = async () => {
@@ -369,11 +272,12 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       return;
     }
 
-    stopBrowserRecognition(true);
     setStatusMessage('');
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setStatusMessage('इस ब्राउज़र में लगातार माइक उपलब्ध नहीं है — नीचे लिखकर अनुवाद करें।');
+      setStatusMessage(
+        'इस ब्राउज़र में माइक स्ट्रीम उपलब्ध नहीं है — नीचे Quick Text से अनुवाद करें।'
+      );
       return;
     }
 
@@ -392,39 +296,24 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       autoTurnLangRef.current = langARef.current;
       setIsConversationActive(true);
 
+      // Single persistent AnalyserNode VAD + MediaRecorder (zero Android SpeechRecognition beeps)
       vadControllerRef.current = startVadRecorder({
         stream,
+        silenceStopMs: 500,
+        maxUtteranceMs: 4000,
         shouldPause: () =>
           !isConversationActiveRef.current ||
           isSpeakingTtsRef.current ||
+          activeTtsCountRef.current > 0 ||
           (typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking)),
-        isServerSttUnavailable: () => serverSttUnavailableRef.current,
         onVoiceActivity: (active) => setIsVoiceActive(active),
         onUtteranceRecorded: (blob) => {
           void processVadBlob(blob);
-        },
-        onFallbackSpeechStart: () => {
-          startSingleBrowserSpeechTurn(autoTurnLangRef.current, true);
-        },
-        onFallbackSpeechPause: () => {
-          stopBrowserRecognition(true);
         },
       });
     } catch {
       setStatusMessage('माइक की अनुमति दें (Please allow microphone access).');
       stopConversation();
-    }
-  };
-
-  const handleManualSingleTurn = (lang: LanguageCode) => {
-    unlockSpeechAudio();
-    if (isConversationActive) {
-      stopConversation();
-    }
-    if (singleTurnMicLang === lang) {
-      stopBrowserRecognition(false);
-    } else {
-      startSingleBrowserSpeechTurn(lang, false);
     }
   };
 
@@ -544,32 +433,42 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       </section>
 
       {/* Live Conversation Status Banner */}
-      {(isConversationActive || singleTurnMicLang || isTranslating || statusMessage) && (
-        <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-400/40 bg-amber-950/45 px-3.5 py-2.5 text-sm text-amber-200 backdrop-blur">
+      {(isConversationActive || isTranslating || statusMessage) && (
+        <div
+          className={`flex items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-sm backdrop-blur ${
+            isTranslating
+              ? 'border-sky-400/50 bg-sky-950/45 text-sky-200'
+              : statusMessage && !isConversationActive
+                ? 'border-amber-400/40 bg-amber-950/45 text-amber-200'
+                : 'border-emerald-400/40 bg-emerald-950/35 text-emerald-200'
+          }`}
+        >
           <div className="flex items-center gap-2 font-semibold">
-            {(isConversationActive || singleTurnMicLang) && (
+            {(isConversationActive || isTranslating) && (
               <span
-                className={`h-2.5 w-2.5 rounded-full ${
-                  isSpeakingTts
-                    ? 'bg-emerald-400 animate-pulse'
-                    : isVoiceActive || singleTurnMicLang
-                      ? 'bg-amber-400 animate-ping'
-                      : 'bg-emerald-400'
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                  isTranslating
+                    ? 'bg-sky-400 animate-ping'
+                    : isSpeakingTts
+                      ? 'bg-emerald-400 animate-pulse'
+                      : isVoiceActive
+                        ? 'bg-amber-400 animate-ping'
+                        : 'bg-emerald-400'
                 }`}
               />
             )}
-            <span>
-              {isSpeakingTts
-                ? 'बोल रहा हूँ... (माइक रुका है) / Speaking reply...'
-                : isTranslating
-                  ? 'अनुवाद हो रहा है... / Translating...'
-                  : singleTurnMicLang
-                    ? `${getLanguageConfig(singleTurnMicLang).countryCode} • ${getLanguageConfig(singleTurnMicLang).listeningText}`
+            <span className="text-xs sm:text-sm leading-snug">
+              {isTranslating
+                ? 'Translating... / अनुवाद हो रहा है...'
+                : isSpeakingTts
+                  ? 'बोल रहा हूँ... (माइक रुका है) / Speaking reply...'
+                  : statusMessage
+                    ? statusMessage
                     : isConversationActive
                       ? isVoiceActive
-                        ? 'सुन रहा हूँ... / Listening to speech...'
+                        ? 'सुन रहा हूँ... / Speech detected...'
                         : `चालू है: ${cfgA.nativeName} ↔ ${cfgB.nativeName} • बोलिए`
-                      : statusMessage}
+                      : ''}
             </span>
           </div>
         </div>
@@ -591,14 +490,14 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
           )}
         </div>
 
-        {messages.length === 0 && !interimText && (
+        {messages.length === 0 && (
           <div className="flex h-40 flex-col items-center justify-center text-center text-slate-400">
             <Sparkles className="mb-2 h-8 w-8 text-orange-400" />
             <p className="text-base font-bold text-slate-200">
-              नीचे &quot;बातचीत शुरू करें&quot; दबाकर बोलें
+              नीचे &quot;बातचीत शुरू करें&quot; दबाकर बोलें या लिखें
             </p>
             <p className="mt-1 text-xs text-slate-400">
-              Auto-detects {cfgA.nativeName} &amp; {cfgB.nativeName} continuously
+              Auto-detects {cfgA.nativeName} &amp; {cfgB.nativeName}
             </p>
           </div>
         )}
@@ -625,12 +524,16 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
                   type="button"
                   onClick={() => {
                     unlockSpeechAudio();
-                    void speakTranslatedAudio(msg.translatedText, msg.targetLang, prefs);
+                    void speakTranslatedAudio(msg.translatedText, msg.targetLang, prefs, {
+                      interrupt: true,
+                      rateOverride: Math.max(1.02, prefs.speechRate),
+                    });
                   }}
-                  className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-xl border border-amber-400/30 bg-slate-900/95 px-2.5 py-1.5 text-amber-300 shadow-sm transition hover:bg-slate-800 active:scale-95"
-                  aria-label="Replay audio"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-amber-400/30 bg-slate-900/95 px-3 py-1.5 text-xs font-extrabold text-amber-200 shadow-sm transition hover:bg-slate-800 active:scale-95"
+                  aria-label="Play translated audio"
                 >
-                  <Volume2 className="h-4 w-4" />
+                  <Volume2 className="h-4 w-4 text-amber-400" />
+                  🔊 Play
                 </button>
               </div>
 
@@ -649,22 +552,16 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
           );
         })}
 
-        {interimText && (
-          <div className="rounded-2xl border border-dashed border-amber-400/60 bg-amber-950/25 p-3.5 text-lg font-semibold text-amber-200">
-            {interimText}...
-          </div>
-        )}
-
         <div ref={listBottomRef} />
       </section>
 
-      {/* Quick Text Fallback Bar */}
+      {/* Fast Quick Text Input Bar (Works reliably even in noisy places) */}
       <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
         <select
-          aria-label="Text input language"
+          aria-label="Quick text input language"
           value={manualLang}
           onChange={(e) => setManualLang(e.target.value as LanguageCode)}
-          className="min-h-[44px] rounded-xl border border-white/10 bg-slate-950/80 px-2.5 py-2 text-xs font-black text-white focus:border-orange-500 focus:outline-none"
+          className="min-h-[46px] rounded-xl border border-white/10 bg-slate-950/80 px-2.5 py-2 text-xs font-black text-white focus:border-orange-500 focus:outline-none"
         >
           <option value={langA}>{cfgA.countryCode}</option>
           <option value={langB}>{cfgB.countryCode}</option>
@@ -673,40 +570,18 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
           type="text"
           value={manualInput}
           onChange={(e) => setManualInput(e.target.value)}
-          placeholder="या यहाँ लिखें / Type to translate..."
-          className="min-h-[44px] flex-1 rounded-xl border border-white/10 bg-slate-950/80 px-3.5 py-2 text-sm text-white placeholder:text-slate-500 focus:border-orange-500 focus:outline-none"
+          placeholder="Quick Text: यहाँ लिखें / Type..."
+          className="min-h-[46px] flex-1 rounded-xl border border-white/10 bg-slate-950/80 px-3.5 py-2 text-sm text-white placeholder:text-slate-500 focus:border-orange-500 focus:outline-none"
         />
         <button
           type="submit"
           disabled={!manualInput.trim() || isTranslating}
           className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500 to-amber-600 text-white shadow-md transition hover:from-orange-400 hover:to-amber-500 disabled:opacity-40"
-          aria-label="Send and translate text"
+          aria-label="Translate quick text"
         >
           <Send className="h-4 w-4" />
         </button>
       </form>
-
-      {/* Compact Single-Turn Manual Option */}
-      <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-slate-400">
-        <span>एक बार बोलें (Single turn):</span>
-        <div className="flex gap-1.5">
-          {[cfgA, cfgB].map((cfg) => (
-            <button
-              key={cfg.id}
-              type="button"
-              onClick={() => handleManualSingleTurn(cfg.id)}
-              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
-                singleTurnMicLang === cfg.id
-                  ? 'border-amber-400 bg-amber-500/25 text-amber-200'
-                  : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
-              }`}
-            >
-              <Mic className="h-3 w-3" />
-              {cfg.countryCode} {cfg.nativeName}
-            </button>
-          ))}
-        </div>
-      </div>
 
       {/* Single Prominent Google-Translate-Style Auto Conversation Toggle Button */}
       <button
@@ -724,7 +599,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
             <div className="text-left">
               <div className="text-lg font-black leading-tight">⏹️ रोकें / Stop</div>
               <div className="text-xs font-semibold text-white/90">
-                ऑटो अनुवाद चालू है • Auto Conversation Active
+                ऑटो अनुवाद चालू है • Zero-Beep Hands-Free
               </div>
             </div>
           </>
