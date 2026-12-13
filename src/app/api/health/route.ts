@@ -1,17 +1,26 @@
 import { NextResponse } from 'next/server';
-import { isSupabaseConfigured } from '@/lib/supabase';
 
+export const dynamic = 'force-dynamic';
+
+const HEALTH_BODY = '{"status":"ok"}';
+
+const HEALTH_HEADERS = {
+  'Content-Type': 'application/json',
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+};
+
+/** Returns a tiny 15-byte JSON health payload for uptime monitors. */
 export async function GET() {
-  return NextResponse.json({
-    ok: true,
-    service: 'bhashasetu',
-    supabaseConfigured: isSupabaseConfigured(),
-    aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim()),
-    ttsConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim()),
-    twilioConfigured: Boolean(
-      process.env.TWILIO_ACCOUNT_SID?.trim() &&
-        process.env.TWILIO_AUTH_TOKEN?.trim() &&
-        process.env.TWILIO_PHONE_NUMBER?.trim()
-    ),
+  return new NextResponse(HEALTH_BODY, {
+    status: 200,
+    headers: HEALTH_HEADERS,
+  });
+}
+
+/** Handles HTTP HEAD uptime probes with 200 OK and matching cache headers. */
+export async function HEAD() {
+  return new NextResponse(null, {
+    status: 200,
+    headers: HEALTH_HEADERS,
   });
 }
