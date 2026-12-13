@@ -1,17 +1,17 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ArrowLeftRight,
   Mic,
   Send,
   Sparkles,
   Square,
+  Star,
   Trash2,
   Volume2,
 } from 'lucide-react';
 import {
-  detectSpokenLanguageBetweenPair,
   getLanguageConfig,
   SUPPORTED_LANGUAGES,
   type LanguageCode,
@@ -22,12 +22,25 @@ import {
   transcribeAndTranslateAudioInBrowser,
 } from '@/lib/geminiClient';
 import {
+  isPhraseSaved,
+  saveTrilingualPhrase,
+  shouldAutoSavePhrase,
+} from '@/lib/savedHistory';
+import {
   requestTranslate,
   speakTranslatedAudio,
   unlockSpeechAudio,
   warmBrowserVoices,
 } from '@/lib/speech';
-import { startVadRecorder, type VadController } from '@/lib/vadRecorder';
+import {
+  getServerSavedPhrasesSnapshot,
+  loadSavedPhrases,
+  subscribeSavedPhrases,
+} from '@/lib/storage';
+import {
+  startManualFilteredCapture,
+  type ManualCaptureController,
+} from '@/lib/vadRecorder';
 import type { ConversationEntry, UserPreferences } from '@/types/bhashasetu';
 
 interface FaceToFaceModeProps {
@@ -37,13 +50,13 @@ interface FaceToFaceModeProps {
 export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
   const [langA, setLangA] = useState<LanguageCode>('hi-IN');
   const [langB, setLangB] = useState<LanguageCode>('tr-TR');
-  const [isConversationActive, setIsConversationActive] = useState<boolean>(false);
-  const [isVoiceActive, setIsVoiceActive] = useState<boolean>(false);
-  const [isSpeakingTts, setIsSpeakingTts] = useState<boolean>(false);
-  const [manualInput, setManualInput] = useState<string>('');
-  const [manualLang, setManualLang] = useState<LanguageCode>('hi-IN');
+  const [recordingSide, setRecordingSide] = useState<'A' | 'B' | null>(null);
+  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
+  const [manualInput, setManualInput] = useState<string>('');
+  const [manualLang, setManualLang] = useState<LanguageCode>('hi-IN');
+  const [savingId, setSavingId] = useState<string>('');
   const [messages, setMessages] = useState<ConversationEntry[]>([
     {
       id: 'welcome-sample',
@@ -57,13 +70,14 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
     },
   ]);
 
-  const vadControllerRef = useRef<VadController | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const isSpeakingTtsRef = useRef<boolean>(false);
-  const isConversationActiveRef = useRef<boolean>(false);
-  const activeTtsCountRef = useRef<number>(0);
-  const fallbackRunningRef = useRef<boolean>(false);
-  const autoTurnLangRef = useRef<LanguageCode>('hi-IN');
+  const savedPhrases = useSyncExternalStore(
+    subscribeSavedPhrases,
+    loadSavedPhrases,
+    getServerSavedPhrasesSnapshot
+  );
+
+  const captureCtrlRef = useRef<ManualCaptureController | null>(null);
+  const activeStreamRef = useRef<MediaStream | null>(null);
   const listBottomRef = useRef<HTMLDivElement | null>(null);
   const prefsRef = useRef(prefs);
   const langARef = useRef(langA);
@@ -81,34 +95,30 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
   useEffect(() => {
     langARef.current = langA;
     langBRef.current = langB;
-    autoTurnLangRef.current = langA;
   }, [langA, langB]);
 
   useEffect(() => {
     listBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isTranslating]);
 
-  const stopConversation = useCallback(() => {
-    isConversationActiveRef.current = false;
-    setIsConversationActive(false);
-    setIsVoiceActive(false);
-    setIsTranslating(false);
-
-    if (vadControllerRef.current) {
-      vadControllerRef.current.stop();
-      vadControllerRef.current = null;
+  const releaseCaptureResources = useCallback(() => {
+    if (captureCtrlRef.current) {
+      captureCtrlRef.current.cancel();
+      captureCtrlRef.current = null;
     }
-    if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
-      micStreamRef.current = null;
+    if (activeStreamRef.current) {
+      activeStreamRef.current.getTracks().forEach((t) => t.stop());
+      activeStreamRef.current = null;
     }
+    setRecordingSide(null);
+    setAudioLevel(0);
   }, []);
 
   useEffect(() => {
     return () => {
-      stopConversation();
+      releaseCaptureResources();
     };
-  }, [stopConversation]);
+  }, [releaseCaptureResources]);
 
   const appendAndSpeakTranslation = useCallback(
     async (
@@ -130,35 +140,38 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
       };
 
       setMessages((prev) => [...prev, entry]);
-      autoTurnLangRef.current = targetLang;
+
+      if (
+        prefsRef.current.autoSaveDailyPhrases &&
+        shouldAutoSavePhrase(originalText, translatedText)
+      ) {
+        void saveTrilingualPhrase({
+          originalText,
+          translatedText,
+          sourceLang,
+          targetLang,
+          prefs: prefsRef.current,
+          source: 'auto',
+        });
+      }
 
       if (prefsRef.current.autoSpeak) {
-        activeTtsCountRef.current += 1;
-        isSpeakingTtsRef.current = true;
-        setIsSpeakingTts(true);
-        try {
-          await speakTranslatedAudio(translatedText, targetLang, prefsRef.current, {
-            interrupt: false,
-            rateOverride: Math.max(1.04, prefsRef.current.speechRate),
-          });
-        } finally {
-          activeTtsCountRef.current = Math.max(0, activeTtsCountRef.current - 1);
-          if (activeTtsCountRef.current === 0) {
-            isSpeakingTtsRef.current = false;
-            setIsSpeakingTts(false);
-          }
-        }
+        void speakTranslatedAudio(translatedText, targetLang, prefsRef.current, {
+          interrupt: true,
+          rateOverride: Math.max(1.02, prefsRef.current.speechRate),
+        });
       }
     },
     []
   );
 
   const handleTranslateAndSpeak = useCallback(
-    async (rawText: string, sourceLang: LanguageCode) => {
+    async (rawText: string, sourceLang: LanguageCode, explicitTarget?: LanguageCode) => {
       const clean = rawText.trim();
       if (!clean) return;
 
-      const tgt = sourceLang === langARef.current ? langBRef.current : langARef.current;
+      const tgt =
+        explicitTarget ?? (sourceLang === langARef.current ? langBRef.current : langARef.current);
 
       setStatusMessage('');
       setIsTranslating(true);
@@ -177,106 +190,88 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
     [appendAndSpeakTranslation]
   );
 
-  const processVadBlob = useCallback(
-    async (blob: Blob) => {
-      if (
-        !isConversationActiveRef.current ||
-        blob.size < 350 ||
-        isSpeakingTtsRef.current ||
-        fallbackRunningRef.current
-      ) {
-        return;
-      }
-
-      const a = langARef.current;
-      const b = langBRef.current;
-
-      setIsVoiceActive(false);
+  const processCapturedAudio = useCallback(
+    async (blob: Blob, src: LanguageCode, tgt: LanguageCode) => {
       setIsTranslating(true);
       setStatusMessage('');
 
+      // Strict 3-second anti-hang failsafe + automatic client fallback
+      const failsafeTimer = setTimeout(() => {
+        setIsTranslating(false);
+      }, 6500);
+
       try {
-        // Direct browser-to-Gemini multimodal call (bypasses Render's geo-restricted server IP)
         const directRes = await transcribeAndTranslateAudioInBrowser({
           blob,
-          sourceLang: a,
-          targetLang: b,
-          autoDetectPair: true,
+          sourceLang: src,
+          targetLang: tgt,
+          autoDetectPair: false,
           prefs: prefsRef.current,
+          timeoutMs: 3000,
         });
 
         if (directRes.ok) {
           if (!directRes.originalText) {
+            setStatusMessage('आवाज़ साफ़ नहीं सुनाई दी — दोबारा बोलें या नीचे लिखें।');
             return;
           }
-          const detected =
-            directRes.detectedLang === a || directRes.detectedLang === b
-              ? directRes.detectedLang
-              : detectSpokenLanguageBetweenPair(
-                  directRes.originalText,
-                  a,
-                  b,
-                  autoTurnLangRef.current
-                );
-          const target = detected === a ? b : a;
-
           if (directRes.translatedText) {
             await appendAndSpeakTranslation(
               directRes.originalText,
               directRes.translatedText,
-              detected,
-              target,
+              src,
+              tgt,
               'gemini'
             );
           } else {
-            await handleTranslateAndSpeak(directRes.originalText, detected);
+            await handleTranslateAndSpeak(directRes.originalText, src, tgt);
           }
           return;
         }
 
-        // Clean single-turn SpeechRecognition + client-side Google Translate fallback if direct Gemini fails
-        fallbackRunningRef.current = true;
-        try {
-          const fallbackTurn = await captureSingleSpeechFallback(
-            a,
-            b,
-            autoTurnLangRef.current
-          );
-          if (fallbackTurn?.transcript) {
-            await handleTranslateAndSpeak(
-              fallbackTurn.transcript,
-              fallbackTurn.detectedLang
-            );
-          } else if (directRes.error) {
-            setStatusMessage(`आवाज़ साफ़ नहीं मिली — फिर से बोलें (${directRes.error})`);
-          }
-        } finally {
-          fallbackRunningRef.current = false;
+        // Automatic fallback: single-turn SpeechRecognition + client Google Translate
+        const fallbackTurn = await captureSingleSpeechFallback(src, tgt, src);
+        if (fallbackTurn?.transcript) {
+          await handleTranslateAndSpeak(fallbackTurn.transcript, src, tgt);
+        } else {
+          setStatusMessage('आवाज़ समझ नहीं आई — दोबारा बोलें या Quick Text में लिखें।');
         }
       } catch {
-        setStatusMessage('आवाज़ सुनने में दिक्कत हुई — कृपया दोबारा बोलें।');
+        setStatusMessage('दोबारा बोलें या Quick Text का उपयोग करें।');
       } finally {
+        clearTimeout(failsafeTimer);
         setIsTranslating(false);
       }
     },
     [appendAndSpeakTranslation, handleTranslateAndSpeak]
   );
 
-  const toggleAutoConversation = async () => {
+  const handleDedicatedMicPress = async (side: 'A' | 'B') => {
     unlockSpeechAudio();
 
-    if (isConversationActive) {
-      stopConversation();
+    // If user taps the active button again, immediately stop & translate
+    if (recordingSide === side && captureCtrlRef.current) {
+      captureCtrlRef.current.stopAndFlush();
       return;
     }
 
+    // Cancel any other active recording cleanly
+    releaseCaptureResources();
     setStatusMessage('');
-    void resolveGeminiApiKey(prefsRef.current);
+
+    const src = side === 'A' ? langARef.current : langBRef.current;
+    const tgt = side === 'A' ? langBRef.current : langARef.current;
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setStatusMessage(
-        'इस ब्राउज़र में माइक उपलब्ध नहीं है — नीचे Quick Text से अनुवाद करें।'
-      );
+      // Fallback directly to single-turn browser SpeechRecognition if MediaStream isn't supported
+      setRecordingSide(side);
+      const speechTurn = await captureSingleSpeechFallback(src, tgt, src);
+      setRecordingSide(null);
+      if (speechTurn?.transcript) {
+        await handleTranslateAndSpeak(speechTurn.transcript, src, tgt);
+      } else {
+        setStatusMessage('माइक उपलब्ध नहीं — नीचे Quick Text से तुरंत अनुवाद करें।');
+      }
       return;
     }
 
@@ -290,42 +285,40 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
         video: false,
       });
 
-      micStreamRef.current = stream;
-      isConversationActiveRef.current = true;
-      autoTurnLangRef.current = langARef.current;
-      setIsConversationActive(true);
+      activeStreamRef.current = stream;
+      setRecordingSide(side);
 
-      // Single persistent AnalyserNode VAD + MediaRecorder (zero Android SpeechRecognition loops)
-      vadControllerRef.current = startVadRecorder({
+      captureCtrlRef.current = startManualFilteredCapture({
         stream,
-        silenceStopMs: 500,
-        maxUtteranceMs: 4000,
-        shouldPause: () =>
-          !isConversationActiveRef.current ||
-          isSpeakingTtsRef.current ||
-          activeTtsCountRef.current > 0 ||
-          fallbackRunningRef.current ||
-          (typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking)),
-        onVoiceActivity: (active) => setIsVoiceActive(active),
-        onUtteranceRecorded: (blob) => {
-          void processVadBlob(blob);
+        silenceStopMs: 750,
+        maxDurationMs: 6000,
+        onAudioLevel: (lvl) => setAudioLevel(lvl),
+        onRecorded: (blob) => {
+          captureCtrlRef.current = null;
+          if (activeStreamRef.current) {
+            activeStreamRef.current.getTracks().forEach((t) => t.stop());
+            activeStreamRef.current = null;
+          }
+          setRecordingSide(null);
+          setAudioLevel(0);
+          void processCapturedAudio(blob, src, tgt);
         },
       });
     } catch {
-      setStatusMessage('माइक की अनुमति दें (Please allow microphone access).');
-      stopConversation();
+      releaseCaptureResources();
+      setStatusMessage('माइक की अनुमति दें (Allow microphone permission in browser).');
     }
   };
 
   const swapLanguages = () => {
-    stopConversation();
+    releaseCaptureResources();
     setLangA(langB);
     setLangB(langA);
     setManualLang(langB);
   };
 
   const applyPreset = (a: LanguageCode, b: LanguageCode) => {
-    stopConversation();
+    releaseCaptureResources();
     setLangA(a);
     setLangB(b);
     setManualLang(a);
@@ -338,6 +331,22 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
     const text = manualInput;
     setManualInput('');
     await handleTranslateAndSpeak(text, manualLang);
+  };
+
+  const handleManualSave = async (msg: ConversationEntry) => {
+    setSavingId(msg.id);
+    try {
+      await saveTrilingualPhrase({
+        originalText: msg.originalText,
+        translatedText: msg.translatedText,
+        sourceLang: msg.sourceLang,
+        targetLang: msg.targetLang,
+        prefs,
+        source: 'manual',
+      });
+    } finally {
+      setSavingId('');
+    }
   };
 
   const cfgA = getLanguageConfig(langA);
@@ -389,7 +398,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
             value={langA}
             onChange={(e) => {
               const next = e.target.value as LanguageCode;
-              stopConversation();
+              releaseCaptureResources();
               if (next === langB) setLangB(langA);
               setLangA(next);
               setManualLang(next);
@@ -417,7 +426,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
             value={langB}
             onChange={(e) => {
               const next = e.target.value as LanguageCode;
-              stopConversation();
+              releaseCaptureResources();
               if (next === langA) setLangA(langB);
               setLangB(next);
             }}
@@ -432,52 +441,59 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
         </div>
       </section>
 
-      {/* Live Conversation Status Banner */}
-      {(isConversationActive || isTranslating || statusMessage) && (
+      {/* Live Status + Noise-Filtered Audio Level Meter */}
+      {(recordingSide || isTranslating || statusMessage) && (
         <div
-          className={`flex items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-sm backdrop-blur ${
+          className={`rounded-2xl border px-3.5 py-2.5 text-sm backdrop-blur ${
             isTranslating
               ? 'border-sky-400/50 bg-sky-950/45 text-sky-200'
-              : statusMessage && !isConversationActive
-                ? 'border-amber-400/40 bg-amber-950/45 text-amber-200'
-                : 'border-emerald-400/40 bg-emerald-950/35 text-emerald-200'
+              : recordingSide
+                ? 'border-emerald-400/50 bg-emerald-950/40 text-emerald-200'
+                : 'border-amber-400/40 bg-amber-950/45 text-amber-200'
           }`}
         >
-          <div className="flex items-center gap-2 font-semibold">
-            {(isConversationActive || isTranslating) && (
-              <span
-                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                  isTranslating
-                    ? 'bg-sky-400 animate-ping'
-                    : isSpeakingTts
-                      ? 'bg-emerald-400 animate-pulse'
-                      : isVoiceActive
-                        ? 'bg-amber-400 animate-ping'
-                        : 'bg-emerald-400'
-                }`}
-              />
+          <div className="flex items-center justify-between gap-2 font-semibold">
+            <div className="flex items-center gap-2">
+              {(recordingSide || isTranslating) && (
+                <span
+                  className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                    isTranslating ? 'bg-sky-400 animate-ping' : 'bg-emerald-400 animate-ping'
+                  }`}
+                />
+              )}
+              <span className="text-xs sm:text-sm">
+                {isTranslating
+                  ? 'अनुवाद हो रहा है... / Translating...'
+                  : recordingSide
+                    ? `सुन रहा हूँ (${recordingSide === 'A' ? cfgA.nativeName : cfgB.nativeName})... बोलें या रोकें`
+                    : statusMessage}
+              </span>
+            </div>
+            {recordingSide && (
+              <button
+                type="button"
+                onClick={() => captureCtrlRef.current?.stopAndFlush()}
+                className="rounded-xl bg-slate-950/90 px-3 py-1 text-xs font-bold text-white"
+              >
+                Done
+              </button>
             )}
-            <span className="text-xs sm:text-sm leading-snug">
-              {isTranslating
-                ? 'अनुवाद हो रहा है... / Translating...'
-                : isSpeakingTts
-                  ? 'बोल रहा हूँ... / Speaking translation...'
-                  : statusMessage
-                    ? statusMessage
-                    : isConversationActive
-                      ? isVoiceActive
-                        ? 'सुन रहा है... / Listening...'
-                        : `सुन रहा है... / Listening... (${cfgA.nativeName} ↔ ${cfgB.nativeName})`
-                      : ''}
-            </span>
           </div>
+          {recordingSide && (
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-900/90">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-400 via-amber-400 to-orange-500 transition-all duration-75"
+                style={{ width: `${Math.max(8, Math.round(audioLevel * 100))}%` }}
+              />
+            </div>
+          )}
         </div>
       )}
 
       {/* Large Dual-Language Subtitle Bubbles */}
-      <section className="flex-1 space-y-3 overflow-y-auto rounded-2xl border border-white/10 bg-slate-950/55 p-3.5 backdrop-blur-md min-h-[240px]">
+      <section className="flex-1 space-y-3 overflow-y-auto rounded-2xl border border-white/10 bg-slate-950/55 p-3.5 backdrop-blur-md min-h-[220px]">
         <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-400">
-          <span>बड़े अक्षरों में अनुवाद / Conversation Subtitles</span>
+          <span>बड़े अक्षरों में अनुवाद / Live Subtitles</span>
           {messages.length > 0 && (
             <button
               type="button"
@@ -491,13 +507,13 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
         </div>
 
         {messages.length === 0 && (
-          <div className="flex h-40 flex-col items-center justify-center text-center text-slate-400">
+          <div className="flex h-36 flex-col items-center justify-center text-center text-slate-400">
             <Sparkles className="mb-2 h-8 w-8 text-orange-400" />
             <p className="text-base font-bold text-slate-200">
-              नीचे &quot;बातचीत शुरू करें&quot; दबाकर बोलें
+              नीचे किसी भी माइक बटन को दबाकर बोलें
             </p>
             <p className="mt-1 text-xs text-slate-400">
-              Auto-detects {cfgA.nativeName} &amp; {cfgB.nativeName}
+              300Hz–3400Hz noise filter enabled for loud workplaces
             </p>
           </div>
         )}
@@ -506,6 +522,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
           const srcCfg = getLanguageConfig(msg.sourceLang);
           const tgtCfg = getLanguageConfig(msg.targetLang);
           const isLeft = msg.speakerSide === 'left';
+          const savedAlready = isPhraseSaved(msg.originalText, savedPhrases);
 
           return (
             <article
@@ -520,21 +537,37 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-slate-950/75 px-2.5 py-1 text-xs font-bold text-slate-200">
                   {srcCfg.countryCode} {srcCfg.nativeName} → {tgtCfg.countryCode} {tgtCfg.nativeName}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    unlockSpeechAudio();
-                    void speakTranslatedAudio(msg.translatedText, msg.targetLang, prefs, {
-                      interrupt: true,
-                      rateOverride: Math.max(1.04, prefs.speechRate),
-                    });
-                  }}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-amber-400/30 bg-slate-900/95 px-3 py-1.5 text-xs font-extrabold text-amber-200 shadow-sm transition hover:bg-slate-800 active:scale-95"
-                  aria-label="Play translated audio"
-                >
-                  <Volume2 className="h-4 w-4 text-amber-400" />
-                  🔊 Play
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleManualSave(msg)}
+                    disabled={savingId === msg.id}
+                    className={`inline-flex min-h-[34px] items-center gap-1 rounded-xl border px-2.5 py-1 text-xs font-bold transition ${
+                      savedAlready
+                        ? 'border-amber-400/40 bg-amber-500/20 text-amber-200'
+                        : 'border-white/10 bg-slate-900/95 text-slate-200 hover:bg-slate-800'
+                    }`}
+                    aria-label="Save phrase"
+                  >
+                    <Star className={`h-3.5 w-3.5 ${savedAlready ? 'fill-amber-400 text-amber-400' : ''}`} />
+                    {savedAlready ? 'Saved' : 'Save'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockSpeechAudio();
+                      void speakTranslatedAudio(msg.translatedText, msg.targetLang, prefs, {
+                        interrupt: true,
+                        rateOverride: Math.max(1.02, prefs.speechRate),
+                      });
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-amber-400/30 bg-slate-900/95 px-2.5 py-1 text-xs font-extrabold text-amber-200 shadow-sm transition hover:bg-slate-800 active:scale-95"
+                    aria-label="Play translated audio"
+                  >
+                    <Volume2 className="h-4 w-4 text-amber-400" />
+                    🔊 Play
+                  </button>
+                </div>
               </div>
 
               <p
@@ -555,7 +588,7 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
         <div ref={listBottomRef} />
       </section>
 
-      {/* Fast Quick Text Input Bar (Works reliably even in noisy places) */}
+      {/* Fast Quick Text Input Bar */}
       <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
         <select
           aria-label="Quick text input language"
@@ -583,40 +616,70 @@ export function FaceToFaceMode({ prefs }: FaceToFaceModeProps) {
         </button>
       </form>
 
-      {/* Single Prominent Google-Translate-Style Auto Conversation Toggle Button */}
-      <button
-        type="button"
-        onClick={() => void toggleAutoConversation()}
-        className={`flex min-h-[68px] w-full items-center justify-center gap-3 rounded-[24px] px-5 py-4 text-center text-white shadow-xl transition-all active:scale-[0.98] ${
-          isConversationActive
-            ? 'border border-red-300/40 bg-gradient-to-r from-red-600 via-rose-600 to-orange-600 ring-4 ring-red-500/35 animate-pulse'
-            : 'border border-white/20 bg-gradient-to-r from-orange-500 via-amber-500 to-emerald-500 hover:brightness-110'
-        }`}
-      >
-        {isConversationActive ? (
-          <>
-            <Square className="h-6 w-6 fill-white shrink-0" />
-            <div className="text-left">
-              <div className="text-lg font-black leading-tight">⏹️ रोकें / Stop</div>
-              <div className="text-xs font-semibold text-white/90">
-                ऑटो अनुवाद चालू है • Direct AI Conversation
-              </div>
-            </div>
-          </>
-        ) : (
-          <>
-            <Mic className="h-7 w-7 shrink-0" />
-            <div className="text-left">
-              <div className="text-lg font-black leading-tight">
-                🎙️ बातचीत शुरू करें / Start Conversation
-              </div>
-              <div className="text-xs font-semibold text-white/90">
-                {cfgA.nativeName} ↔ {cfgB.nativeName} • Auto-detect &amp; speak
-              </div>
-            </div>
-          </>
-        )}
-      </button>
+      {/* Two Large Dedicated Mic Buttons */}
+      <section className="grid grid-cols-2 gap-3 pt-0.5">
+        <button
+          type="button"
+          onClick={() => void handleDedicatedMicPress('A')}
+          disabled={isTranslating && recordingSide !== 'A'}
+          className={`flex min-h-[92px] flex-col items-center justify-center gap-1.5 rounded-[24px] px-3 py-3 text-center text-white transition-all active:scale-[0.97] ${
+            recordingSide === 'A'
+              ? `ring-4 ${cfgA.theme.ring} ${cfgA.theme.bg} animate-pulse`
+              : `${cfgA.theme.bg} ${cfgA.theme.bgHover}`
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {recordingSide === 'A' ? (
+              <Square className="h-5 w-5 fill-white" />
+            ) : (
+              <Mic className="h-6 w-6" />
+            )}
+            <span className="inline-flex items-center rounded-lg bg-black/25 px-2 py-0.5 text-xs font-black tracking-wider text-white ring-1 ring-white/25">
+              {cfgA.countryCode}
+            </span>
+          </div>
+          <span className="text-sm font-black leading-tight sm:text-base">
+            {recordingSide === 'A'
+              ? 'रोकें / Stop'
+              : langA === 'hi-IN'
+                ? '🎙️ हिंदी बोलें'
+                : cfgA.speakButton.native}
+          </span>
+          <span className="text-[11px] font-medium text-white/90">
+            {langA === 'hi-IN' ? `Speak Hindi → ${cfgB.nativeName}` : `${cfgA.nativeName} → ${cfgB.nativeName}`}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleDedicatedMicPress('B')}
+          disabled={isTranslating && recordingSide !== 'B'}
+          className={`flex min-h-[92px] flex-col items-center justify-center gap-1.5 rounded-[24px] px-3 py-3 text-center text-white transition-all active:scale-[0.97] ${
+            recordingSide === 'B'
+              ? `ring-4 ${cfgB.theme.ring} ${cfgB.theme.bg} animate-pulse`
+              : `${cfgB.theme.bg} ${cfgB.theme.bgHover}`
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {recordingSide === 'B' ? (
+              <Square className="h-5 w-5 fill-white" />
+            ) : (
+              <Mic className="h-6 w-6" />
+            )}
+            <span className="inline-flex items-center rounded-lg bg-black/25 px-2 py-0.5 text-xs font-black tracking-wider text-white ring-1 ring-white/25">
+              {cfgB.countryCode}
+            </span>
+          </div>
+          <span className="text-sm font-black leading-tight sm:text-base">
+            {recordingSide === 'B'
+              ? 'रोकें / Stop'
+              : `सामने वाले की सुनें`}
+          </span>
+          <span className="text-[11px] font-medium text-white/90">
+            Listen ({cfgB.nativeName} → {cfgA.nativeName})
+          </span>
+        </button>
+      </section>
     </div>
   );
 }

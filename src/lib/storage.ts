@@ -1,41 +1,19 @@
-import type { SavedContact, UserPreferences } from '@/types/bhashasetu';
+import type { SavedPhraseItem, UserPreferences } from '@/types/bhashasetu';
 
 const PREFS_KEY = 'bhashasetu_preferences_v1';
-const CONTACTS_KEY = 'bhashasetu_contacts_v1';
+const SAVED_PHRASES_KEY = 'bhashasetu_saved_phrases_v1';
 
 export const DEFAULT_PREFERENCES: UserPreferences = {
   speechRate: 0.95,
   largeText: true,
   autoSpeak: true,
+  autoSaveDailyPhrases: true,
   apiKeys: {
     geminiApiKey: '',
     openaiApiKey: '',
     elevenlabsApiKey: '',
   },
 };
-
-export const DEFAULT_CONTACTS: SavedContact[] = [
-  {
-    id: 'demo-supervisor',
-    name: 'Ahmet Usta (Site Supervisor)',
-    phone: '+90 532 000 0101',
-    preferredLang: 'tr-TR',
-    isFavorite: true,
-  },
-  {
-    id: 'demo-friend',
-    name: 'Ramesh Kumar (Site Buddy)',
-    phone: '+91 98100 00202',
-    preferredLang: 'hi-IN',
-    isFavorite: true,
-  },
-  {
-    id: 'demo-manager',
-    name: 'HR Office / Manager',
-    phone: '+90 212 000 0303',
-    preferredLang: 'en-US',
-  },
-];
 
 let cachedPrefsSnapshot: UserPreferences | null = null;
 const prefsListeners = new Set<() => void>();
@@ -68,6 +46,10 @@ export function loadPreferences(): UserPreferences {
         typeof parsed.largeText === 'boolean' ? parsed.largeText : DEFAULT_PREFERENCES.largeText,
       autoSpeak:
         typeof parsed.autoSpeak === 'boolean' ? parsed.autoSpeak : DEFAULT_PREFERENCES.autoSpeak,
+      autoSaveDailyPhrases:
+        typeof parsed.autoSaveDailyPhrases === 'boolean'
+          ? parsed.autoSaveDailyPhrases
+          : DEFAULT_PREFERENCES.autoSaveDailyPhrases,
       apiKeys: {
         geminiApiKey: parsed.apiKeys?.geminiApiKey ?? '',
         openaiApiKey: parsed.apiKeys?.openaiApiKey ?? '',
@@ -93,47 +75,56 @@ export function savePreferences(prefs: UserPreferences): void {
   prefsListeners.forEach((listener) => listener());
 }
 
-let cachedContactsSnapshot: SavedContact[] | null = null;
-const contactsListeners = new Set<() => void>();
+const EMPTY_SAVED_PHRASES: SavedPhraseItem[] = [];
+let cachedSavedSnapshot: SavedPhraseItem[] | null = null;
+const savedListeners = new Set<() => void>();
 
-export function subscribeContacts(listener: () => void): () => void {
-  contactsListeners.add(listener);
+export function subscribeSavedPhrases(listener: () => void): () => void {
+  savedListeners.add(listener);
   return () => {
-    contactsListeners.delete(listener);
+    savedListeners.delete(listener);
   };
 }
 
-export function getServerContactsSnapshot(): SavedContact[] {
-  return DEFAULT_CONTACTS;
+export function getServerSavedPhrasesSnapshot(): SavedPhraseItem[] {
+  return EMPTY_SAVED_PHRASES;
 }
 
-export function loadContacts(): SavedContact[] {
-  if (typeof window === 'undefined') return DEFAULT_CONTACTS;
-  if (cachedContactsSnapshot) return cachedContactsSnapshot;
+export function loadSavedPhrases(): SavedPhraseItem[] {
+  if (typeof window === 'undefined') return EMPTY_SAVED_PHRASES;
+  if (cachedSavedSnapshot) return cachedSavedSnapshot;
   try {
-    const raw = window.localStorage.getItem(CONTACTS_KEY);
+    const raw = window.localStorage.getItem(SAVED_PHRASES_KEY);
     if (!raw) {
-      cachedContactsSnapshot = DEFAULT_CONTACTS;
-      return cachedContactsSnapshot;
+      cachedSavedSnapshot = EMPTY_SAVED_PHRASES;
+      return cachedSavedSnapshot;
     }
-    const parsed = JSON.parse(raw) as SavedContact[];
-    cachedContactsSnapshot =
-      Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_CONTACTS;
-    return cachedContactsSnapshot;
+    const parsed = JSON.parse(raw) as SavedPhraseItem[];
+    cachedSavedSnapshot = Array.isArray(parsed) ? parsed : EMPTY_SAVED_PHRASES;
+    return cachedSavedSnapshot;
   } catch {
-    cachedContactsSnapshot = DEFAULT_CONTACTS;
-    return cachedContactsSnapshot;
+    cachedSavedSnapshot = EMPTY_SAVED_PHRASES;
+    return cachedSavedSnapshot;
   }
 }
 
-export function saveContacts(contacts: SavedContact[]): void {
-  cachedContactsSnapshot = contacts;
+export function writeSavedPhrases(items: SavedPhraseItem[]): void {
+  cachedSavedSnapshot = items;
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(CONTACTS_KEY, JSON.stringify(contacts));
+      window.localStorage.setItem(SAVED_PHRASES_KEY, JSON.stringify(items));
     } catch {
       // Ignore storage quota errors
     }
   }
-  contactsListeners.forEach((listener) => listener());
+  savedListeners.forEach((listener) => listener());
+}
+
+export function removeSavedPhrase(id: string): void {
+  const next = loadSavedPhrases().filter((item) => item.id !== id);
+  writeSavedPhrases(next);
+}
+
+export function clearAllSavedPhrases(): void {
+  writeSavedPhrases([]);
 }

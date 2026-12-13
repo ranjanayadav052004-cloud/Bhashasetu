@@ -9,8 +9,10 @@ export interface GeminiAudioTurnResult {
   error?: string;
 }
 
+type GeminiAudioModel = 'gemini-2.5-flash' | 'gemini-2.5-flash-lite' | 'gemini-3.5-flash-lite';
+
 let cachedAiConfigKey: string | null = null;
-let preferredGeminiModel: 'gemini-2.5-flash' | 'gemini-3.5-flash-lite' = 'gemini-2.5-flash';
+let preferredGeminiModel: GeminiAudioModel = 'gemini-2.5-flash';
 
 export async function resolveGeminiApiKey(prefs: UserPreferences): Promise<string> {
   const userKey = prefs.apiKeys.geminiApiKey.trim();
@@ -43,8 +45,8 @@ async function blobToBase64(blob: Blob): Promise<string> {
 }
 
 /**
- * Sends lightweight MediaRecorder audio directly from the user's phone browser
- * to Google Gemini API, bypassing Render's geo-restricted server IP.
+ * Sends noise-filtered MediaRecorder audio directly from the user's phone browser
+ * to Google Gemini API (3s strict timeout), bypassing Render's geo-restricted server IP.
  */
 export async function transcribeAndTranslateAudioInBrowser(options: {
   blob: Blob;
@@ -52,8 +54,16 @@ export async function transcribeAndTranslateAudioInBrowser(options: {
   targetLang: LanguageCode;
   autoDetectPair?: boolean;
   prefs: UserPreferences;
+  timeoutMs?: number;
 }): Promise<GeminiAudioTurnResult> {
-  const { blob, sourceLang, targetLang, autoDetectPair = false, prefs } = options;
+  const {
+    blob,
+    sourceLang,
+    targetLang,
+    autoDetectPair = false,
+    prefs,
+    timeoutMs = 3000,
+  } = options;
 
   if (blob.size < 350) {
     return { ok: true, originalText: '', translatedText: '' };
@@ -74,30 +84,48 @@ export async function transcribeAndTranslateAudioInBrowser(options: {
   const srcMeta = getLanguageConfig(sourceLang);
   const tgtMeta = getLanguageConfig(targetLang);
 
+  const noiseInstructions =
+    'Ignore background machinery, traffic, wind, and crowd noise. Focus ONLY on the primary foreground human speaker. If there is only background noise or silence, return empty strings.';
+
   const prompt = autoDetectPair
     ? [
-        `Listen to this short audio clip. The speaker is speaking either ${srcMeta.nameEnglish} (${srcMeta.id}) OR ${tgtMeta.nameEnglish} (${tgtMeta.id}).`,
+        `Listen to this short audio clip. The primary speaker is speaking either ${srcMeta.nameEnglish} (${srcMeta.id}) OR ${tgtMeta.nameEnglish} (${tgtMeta.id}).`,
+        noiseInstructions,
         `1. Detect which language was spoken ("${srcMeta.id}" or "${tgtMeta.id}").`,
-        `2. Transcribe the exact spoken words into "originalText". If silent, noise, or unintelligible, return empty strings for both.`,
+        `2. Transcribe the exact foreground spoken words into "originalText".`,
         `3. Translate naturally into the OTHER language into "translatedText".`,
         `Return ONLY strict JSON: {"detectedLang":"${srcMeta.id}","originalText":"","translatedText":""}`,
       ].join('\n')
     : [
-        `Listen to this short audio clip in ${srcMeta.nameEnglish} (${srcMeta.id}).`,
-        `1. Transcribe the exact spoken words into "originalText". If silent, noise, or unintelligible, return empty strings for both.`,
+        `Listen to this short audio clip spoken in ${srcMeta.nameEnglish} (${srcMeta.id}).`,
+        noiseInstructions,
+        `1. Transcribe the exact foreground spoken words into "originalText".`,
         `2. Translate naturally into ${tgtMeta.nameEnglish} (${tgtMeta.id}) into "translatedText".`,
         `Return ONLY strict JSON: {"originalText":"","translatedText":""}`,
       ].join('\n');
 
-  const modelsToTry: Array<'gemini-2.5-flash' | 'gemini-3.5-flash-lite'> =
-    preferredGeminiModel === 'gemini-2.5-flash'
-      ? ['gemini-2.5-flash', 'gemini-3.5-flash-lite']
-      : ['gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+  const allModels: GeminiAudioModel[] = [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-3.5-flash-lite',
+  ];
+  const modelsToTry: GeminiAudioModel[] = [
+    preferredGeminiModel,
+    ...allModels.filter((m) => m !== preferredGeminiModel),
+  ];
 
+  const deadlineAt = Date.now() + timeoutMs;
   let lastErr = '';
+
   for (const model of modelsToTry) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 350) {
+      lastErr = lastErr || 'Timed out (3s)';
+      break;
+    }
+
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4500);
+    const timer = setTimeout(() => controller.abort(), remainingMs);
 
     try {
       const generationConfig: Record<string, unknown> = {
@@ -105,7 +133,7 @@ export async function transcribeAndTranslateAudioInBrowser(options: {
         maxOutputTokens: 220,
         responseMimeType: 'application/json',
       };
-      if (model === 'gemini-2.5-flash') {
+      if (model.startsWith('gemini-2.5')) {
         generationConfig.thinkingConfig = { thinkingBudget: 0 };
       }
 
@@ -137,9 +165,7 @@ export async function transcribeAndTranslateAudioInBrowser(options: {
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
         lastErr = `${model} HTTP ${res.status}: ${errBody.slice(0, 90)}`;
-        if (res.status === 404) {
-          preferredGeminiModel =
-            model === 'gemini-2.5-flash' ? 'gemini-3.5-flash-lite' : 'gemini-2.5-flash';
+        if (res.status === 404 || res.status === 400) {
           continue;
         }
         return { ok: false, originalText: '', translatedText: '', error: lastErr };
@@ -173,9 +199,14 @@ export async function transcribeAndTranslateAudioInBrowser(options: {
         translatedText: parsed.translatedText?.trim() ?? '',
       };
     } catch (err) {
-      lastErr = err instanceof Error ? err.message : 'Network error';
+      lastErr =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Timed out (3s)'
+          : err instanceof Error
+            ? err.message
+            : 'Network error';
     } finally {
-      clearTimeout(timeout);
+      clearTimeout(timer);
     }
   }
 

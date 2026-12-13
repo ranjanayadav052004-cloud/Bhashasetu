@@ -131,6 +131,21 @@ export function SettingsDrawer({
               />
             </label>
 
+            <label className="flex items-center justify-between gap-3">
+              <div>
+                <div className="font-semibold text-white">ऑटो-सेव रोज़मर्रा के वाक्य (Auto-Save)</div>
+                <div className="text-xs text-slate-400">उपयोगी वाक्य तीनों भाषाओं में सेव करें</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={prefs.autoSaveDailyPhrases}
+                onChange={(e) =>
+                  onChangePrefs({ ...prefs, autoSaveDailyPhrases: e.target.checked })
+                }
+                className="h-6 w-6 accent-amber-500"
+              />
+            </label>
+
             <div>
               <div className="mb-1.5 flex items-center justify-between text-sm">
                 <span className="font-semibold text-white">बोलने की गति / Speech Speed</span>

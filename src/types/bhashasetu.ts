@@ -1,6 +1,6 @@
 import type { LanguageCode } from '@/config/languages';
 
-export type AppMode = 'conversation' | 'phrasebook' | 'call';
+export type AppMode = 'conversation' | 'call' | 'phrasebook' | 'saved';
 
 export interface ClientApiKeys {
   geminiApiKey: string;
@@ -12,6 +12,7 @@ export interface UserPreferences {
   speechRate: number;
   largeText: boolean;
   autoSpeak: boolean;
+  autoSaveDailyPhrases: boolean;
   apiKeys: ClientApiKeys;
 }
 
@@ -26,12 +27,13 @@ export interface ConversationEntry {
   speakerSide: 'left' | 'right' | 'local' | 'remote';
 }
 
-export interface SavedContact {
+export interface SavedPhraseItem {
   id: string;
-  name: string;
-  phone: string;
-  preferredLang: LanguageCode;
-  isFavorite?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  useCount: number;
+  source: 'manual' | 'auto';
+  translations: Record<LanguageCode, string>;
 }
 
 export interface PhraseEntry {

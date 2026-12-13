@@ -54,10 +54,13 @@ export async function requestTranslate(
   targetLang: LanguageCode,
   prefs: UserPreferences
 ): Promise<{ translatedText: string; engine: ConversationEntry['engine'] }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
   try {
     const res = await fetch('/api/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
       body: JSON.stringify({
         text,
         sourceLang,
@@ -82,6 +85,8 @@ export async function requestTranslate(
     }
   } catch {
     // Fall through to browser CORS fallback
+  } finally {
+    clearTimeout(timeout);
   }
 
   const browserFree = await browserGoogleTranslateFallback(text, sourceLang, targetLang);

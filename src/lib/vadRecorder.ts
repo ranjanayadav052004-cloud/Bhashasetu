@@ -2,22 +2,21 @@ export interface VadController {
   stop: () => void;
 }
 
-interface StartVadOptions {
-  stream: MediaStream;
-  shouldPause: () => boolean;
-  isServerSttUnavailable?: () => boolean;
-  onVoiceActivity: (active: boolean) => void;
-  onUtteranceRecorded: (blob: Blob) => void;
-  onFallbackSpeechStart?: () => void;
-  onFallbackSpeechPause?: () => void;
-  silenceStopMs?: number;
-  maxUtteranceMs?: number;
+export interface ManualCaptureController {
+  stopAndFlush: () => void;
+  cancel: () => void;
 }
 
-const VAD_RMS_THRESHOLD = 0.022;
+interface BandpassPipeline {
+  audioCtx: AudioContext;
+  analyser: AnalyserNode;
+  recordStream: MediaStream;
+  cleanup: () => void;
+}
+
 const VAD_POLL_MS = 50;
-const DEFAULT_SILENCE_STOP_MS = 450;
-const DEFAULT_MAX_UTTERANCE_MS = 3500;
+const DEFAULT_SILENCE_STOP_MS = 600;
+const DEFAULT_MAX_UTTERANCE_MS = 6000;
 const LOW_BITRATE_BPS = 16000;
 
 export function pickLowBitrateRecorderOptions(): MediaRecorderOptions {
@@ -25,12 +24,7 @@ export function pickLowBitrateRecorderOptions(): MediaRecorderOptions {
     return { audioBitsPerSecond: LOW_BITRATE_BPS };
   }
 
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-  ];
-
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
   for (const mimeType of candidates) {
     if (MediaRecorder.isTypeSupported(mimeType)) {
       return { mimeType, audioBitsPerSecond: LOW_BITRATE_BPS };
@@ -39,33 +33,110 @@ export function pickLowBitrateRecorderOptions(): MediaRecorderOptions {
   return { audioBitsPerSecond: LOW_BITRATE_BPS };
 }
 
-export function startVadRecorder({
-  stream,
-  shouldPause,
-  isServerSttUnavailable = () => false,
-  onVoiceActivity,
-  onUtteranceRecorded,
-  onFallbackSpeechStart = () => undefined,
-  onFallbackSpeechPause = () => undefined,
-  silenceStopMs = DEFAULT_SILENCE_STOP_MS,
-  maxUtteranceMs = DEFAULT_MAX_UTTERANCE_MS,
-}: StartVadOptions): VadController {
+/**
+ * Builds a Web Audio 300Hz-3400Hz vocal bandpass pipeline using BiquadFilterNodes
+ * to isolate human speech from background machinery, engine, and wind noise.
+ */
+function createBandpassPipeline(stream: MediaStream): BandpassPipeline | null {
   const WinAudio = window as unknown as {
     AudioContext?: typeof AudioContext;
     webkitAudioContext?: typeof AudioContext;
   };
   const AudioCtx = WinAudio.AudioContext ?? WinAudio.webkitAudioContext;
-  if (!AudioCtx) {
+  if (!AudioCtx) return null;
+
+  const audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended') {
+    void audioCtx.resume().catch(() => undefined);
+  }
+
+  const source = audioCtx.createMediaStreamSource(stream);
+
+  const highpass = audioCtx.createBiquadFilter();
+  highpass.type = 'highpass';
+  highpass.frequency.value = 300;
+  highpass.Q.value = 0.707;
+
+  const lowpass = audioCtx.createBiquadFilter();
+  lowpass.type = 'lowpass';
+  lowpass.frequency.value = 3400;
+  lowpass.Q.value = 0.707;
+
+  const bandpass = audioCtx.createBiquadFilter();
+  bandpass.type = 'bandpass';
+  bandpass.frequency.value = 1350;
+  bandpass.Q.value = 0.45;
+
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+
+  source.connect(highpass);
+  highpass.connect(lowpass);
+  lowpass.connect(bandpass);
+  bandpass.connect(analyser);
+
+  let recordStream = stream;
+  if (typeof audioCtx.createMediaStreamDestination === 'function') {
+    const dest = audioCtx.createMediaStreamDestination();
+    bandpass.connect(dest);
+    if (dest.stream.getAudioTracks().length > 0) {
+      recordStream = dest.stream;
+    }
+  }
+
+  return {
+    audioCtx,
+    analyser,
+    recordStream,
+    cleanup: () => {
+      try {
+        source.disconnect();
+        highpass.disconnect();
+        lowpass.disconnect();
+        bandpass.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      void audioCtx.close().catch(() => undefined);
+    },
+  };
+}
+
+function computeRms(analyser: AnalyserNode, buffer: Float32Array<ArrayBuffer>): number {
+  analyser.getFloatTimeDomainData(buffer);
+  let sumSq = 0;
+  for (let i = 0; i < buffer.length; i += 1) {
+    const sample = buffer[i];
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / buffer.length);
+}
+
+interface StartVadOptions {
+  stream: MediaStream;
+  shouldPause: () => boolean;
+  onVoiceActivity: (active: boolean) => void;
+  onAudioLevel?: (level0to1: number) => void;
+  onUtteranceRecorded: (blob: Blob) => void;
+  silenceStopMs?: number;
+  maxUtteranceMs?: number;
+}
+
+export function startVadRecorder({
+  stream,
+  shouldPause,
+  onVoiceActivity,
+  onAudioLevel,
+  onUtteranceRecorded,
+  silenceStopMs = DEFAULT_SILENCE_STOP_MS,
+  maxUtteranceMs = DEFAULT_MAX_UTTERANCE_MS,
+}: StartVadOptions): VadController {
+  const pipeline = createBandpassPipeline(stream);
+  if (!pipeline) {
     return { stop: () => undefined };
   }
 
-  const audioCtx = new AudioCtx();
-  const source = audioCtx.createMediaStreamSource(stream);
-  const analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 1024;
-  source.connect(analyser);
-
-  const timeData = new Float32Array(analyser.fftSize);
+  const timeData = new Float32Array(pipeline.analyser.fftSize);
   const recorderOptions = pickLowBitrateRecorderOptions();
   let activeRecorder: MediaRecorder | null = null;
   let activeChunks: Blob[] = [];
@@ -73,6 +144,7 @@ export function startVadRecorder({
   let speechStartedAt = 0;
   let lastVoiceAt = 0;
   let wasVoiceActive = false;
+  let noiseFloor = 0.012;
   let stopped = false;
 
   const setVoiceActive = (next: boolean) => {
@@ -103,7 +175,7 @@ export function startVadRecorder({
     activeChunks = [];
     speechStartedAt = now;
     try {
-      const recorder = new MediaRecorder(stream, recorderOptions);
+      const recorder = new MediaRecorder(pipeline.recordStream, recorderOptions);
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) activeChunks.push(ev.data);
       };
@@ -118,7 +190,7 @@ export function startVadRecorder({
       activeRecorder = recorder;
       recorder.start(200);
     } catch {
-      onFallbackSpeechStart();
+      // Recorder unsupported
     }
   };
 
@@ -128,38 +200,33 @@ export function startVadRecorder({
     if (shouldPause()) {
       consecutiveVoiceFrames = 0;
       stopRecorder(true);
-      onFallbackSpeechPause();
+      onAudioLevel?.(0);
       return;
     }
 
-    analyser.getFloatTimeDomainData(timeData);
-    let sumSq = 0;
-    for (let i = 0; i < timeData.length; i += 1) {
-      const sample = timeData[i];
-      sumSq += sample * sample;
-    }
-    const rms = Math.sqrt(sumSq / timeData.length);
+    const rms = computeRms(pipeline.analyser, timeData);
+    const adaptiveThreshold = Math.min(0.13, Math.max(0.02, noiseFloor * 2.25));
+    const normalizedLevel = Math.min(1, rms / Math.max(0.08, adaptiveThreshold * 2.5));
+    onAudioLevel?.(normalizedLevel);
+
     const now = Date.now();
 
-    if (rms >= VAD_RMS_THRESHOLD) {
+    if (rms >= adaptiveThreshold) {
       consecutiveVoiceFrames += 1;
       lastVoiceAt = now;
 
       if (consecutiveVoiceFrames >= 2) {
         setVoiceActive(true);
-
-        if (isServerSttUnavailable()) {
-          onFallbackSpeechStart();
-        } else if (!activeRecorder) {
+        if (!activeRecorder) {
           startRecorder(now);
         } else if (now - speechStartedAt >= maxUtteranceMs) {
-          // Rolling 3.5s phrase cap: flush phrase immediately and continue seamlessly
           stopRecorder(false);
           startRecorder(now);
           setVoiceActive(true);
         }
       }
     } else {
+      noiseFloor = noiseFloor * 0.92 + rms * 0.08;
       consecutiveVoiceFrames = 0;
       if (activeRecorder && activeRecorder.state === 'recording') {
         if (
@@ -179,7 +246,126 @@ export function startVadRecorder({
       stopped = true;
       clearInterval(intervalId);
       stopRecorder(true);
-      void audioCtx.close().catch(() => undefined);
+      onAudioLevel?.(0);
+      pipeline.cleanup();
     },
+  };
+}
+
+interface ManualCaptureOptions {
+  stream: MediaStream;
+  onAudioLevel: (level0to1: number) => void;
+  onRecorded: (blob: Blob) => void;
+  silenceStopMs?: number;
+  maxDurationMs?: number;
+}
+
+/**
+ * Single-turn noise-filtered capture for Face-to-Face dedicated buttons.
+ * Auto-flushes on pause after speech OR at maxDurationMs OR on manual stopAndFlush().
+ */
+export function startManualFilteredCapture({
+  stream,
+  onAudioLevel,
+  onRecorded,
+  silenceStopMs = 750,
+  maxDurationMs = 6000,
+}: ManualCaptureOptions): ManualCaptureController {
+  const pipeline = createBandpassPipeline(stream);
+  const recorderOptions = pickLowBitrateRecorderOptions();
+  const targetStream = pipeline?.recordStream ?? stream;
+
+  let finished = false;
+  let chunks: Blob[] = [];
+  let recorder: MediaRecorder | null = null;
+  let intervalId: ReturnType<typeof setInterval> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const cleanup = () => {
+    if (intervalId) {
+      clearInterval(intervalId);
+      intervalId = null;
+    }
+    if (maxTimer) {
+      clearTimeout(maxTimer);
+      maxTimer = null;
+    }
+    onAudioLevel(0);
+    pipeline?.cleanup();
+  };
+
+  const finalize = (discard: boolean) => {
+    if (finished) return;
+    finished = true;
+
+    if (recorder && recorder.state !== 'inactive') {
+      if (discard) {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+      }
+      try {
+        recorder.stop();
+      } catch {
+        cleanup();
+      }
+    } else {
+      cleanup();
+    }
+  };
+
+  if (typeof MediaRecorder !== 'undefined') {
+    try {
+      recorder = new MediaRecorder(targetStream, recorderOptions);
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, {
+          type: recorder?.mimeType || recorderOptions.mimeType || 'audio/webm',
+        });
+        chunks = [];
+        cleanup();
+        onRecorded(blob);
+      };
+      recorder.start(200);
+    } catch {
+      cleanup();
+    }
+  }
+
+  if (pipeline) {
+    const timeData = new Float32Array(pipeline.analyser.fftSize);
+    let noiseFloor = 0.014;
+    let heardSpeech = false;
+    let lastSpeechAt = Date.now();
+    const startedAt = Date.now();
+
+    intervalId = setInterval(() => {
+      if (finished) return;
+      const rms = computeRms(pipeline.analyser, timeData);
+      const threshold = Math.min(0.12, Math.max(0.02, noiseFloor * 2.1));
+      const level = Math.min(1, rms / Math.max(0.07, threshold * 2.2));
+      onAudioLevel(level);
+
+      const now = Date.now();
+      if (rms >= threshold) {
+        if (now - startedAt > 180) {
+          heardSpeech = true;
+          lastSpeechAt = now;
+        }
+      } else {
+        noiseFloor = noiseFloor * 0.9 + rms * 0.1;
+        if (heardSpeech && now - lastSpeechAt >= silenceStopMs) {
+          finalize(false);
+        }
+      }
+    }, VAD_POLL_MS);
+  }
+
+  maxTimer = setTimeout(() => finalize(false), maxDurationMs);
+
+  return {
+    stopAndFlush: () => finalize(false),
+    cancel: () => finalize(true),
   };
 }
